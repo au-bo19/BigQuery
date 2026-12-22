@@ -141,6 +141,67 @@ end
     @test rec(missing) == "null"
     @test_throws ArgumentError rec(5)
 
+    # The names of the STRUCT fields follow the rules for the columns, at all levels.
+    nested = B.WriteField(Dict("name" => "addr", "type" => "RECORD", "fields" => [
+        Dict("name" => "city", "type" => "STRING"),
+        Dict("name" => "geo", "type" => "RECORD", "fields" => [Dict("name" => "lat", "type" => "FLOAT")]),
+        Dict("name" => "tags", "type" => "RECORD", "mode" => "REPEATED",
+             "fields" => [Dict("name" => "id", "type" => "INTEGER")])]))
+    add(v) = sprint(io -> B.write_value(io, nested, v))
+    message(g) = try
+        g()
+        ""
+    catch e
+        e isa ArgumentError ? e.msg : rethrow()
+    end
+    full = "{\"city\":\"Riga\",\"geo\":{\"lat\":1.5},\"tags\":[{\"id\":1},{\"id\":null}]}"
+    @test add((city = "Riga", geo = (lat = 1.5,), tags = [(id = 1,), (id = missing,)])) == full
+    @test add((TAGS = [(ID = 1,), (Id = missing,)], City = "Riga", Geo = (LAT = 1.5,))) == full
+    @test add(Dict("City" => "Riga", "GEO" => Dict("Lat" => 1.5), "tags" => [Dict("ID" => 1), Dict()])) == full
+    @test add(Dict(:City => "Riga", :geo => Dict(:LAT => 1.5), :Tags => [Dict(:Id => 1), Dict{Symbol,Any}()])) == full
+    @test add(Dict{Any,Any}("city" => "Riga", :geo => (Lat = 1.5,), "Tags" => Any[(ID = 1,), missing])) ==
+          replace(full, "{\"id\":null}" => "null")
+    @test add((Geo = nothing,)) == add(Dict("Geo" => nothing)) == "{\"city\":null,\"geo\":null,\"tags\":[]}"
+    @test add(Dict()) == add(NamedTuple()) == "{\"city\":null,\"geo\":null,\"tags\":[]}"
+
+    unknown = [(city = "Riga", zip_code = "LV") => "`addr.zip_code`; it has city, geo, tags",
+               (geo = (lat = 1.5, lng = 2.5),) => "`addr.geo.lng`; it has lat",
+               (tags = [(id = 1,), (id = 1, x = 2, y = 3)],) => "`addr.tags.x`, `addr.tags.y`; it has id",
+               Dict("zip_code" => "LV") => "`addr.zip_code`; it has city, geo, tags",
+               Dict(:geo => Dict(:lng => 2.5)) => "`addr.geo.lng`; it has lat",
+               Dict("tags" => [Dict("id" => 1, "x" => 2)]) => "`addr.tags.x`; it has id",
+               Dict(1 => 2) => "`addr.1`; it has city, geo, tags"]
+    for (v, text) in unknown
+        @test occursin("has no field named " * text, message(() -> add(v)))
+    end
+    for v in ((city = "a", City = "b"), Dict("city" => "a", "City" => "b"), Dict(:CITY => "a", :City => "b"),
+              Dict{Any,Any}("city" => "a", :city => "b"))
+        @test occursin("more than one field of the data matches the STRUCT field `addr.city`", message(() -> add(v)))
+    end
+    @test occursin("`addr.tags.id`", message(() -> add((tags = [(id = 1, ID = 2)],))))
+
+    # A STRUCT with more fields than the typed search accepts.
+    names40 = [Symbol("f", i) for i in 1:40]
+    wide = B.infer_column("w", [NamedTuple{Tuple(names40)}(Tuple(1:40))])
+    @test sprint(io -> B.write_value(io, wide, NamedTuple{Tuple(reverse(names40))}(Tuple(40:-1:1)))) ==
+          "{" * join(("\"f$i\":$i" for i in 1:40), ",") * "}"
+
+    # The element type of a column shows the names before the package encodes a value.
+    types_message(col) = message(() -> B.check_field_names(nested, eltype(col)))
+    for (v, text) in unknown[1:2]
+        @test occursin(text, types_message([v]))
+        @test occursin(text, types_message(Union{Missing,Nothing,typeof(v)}[v, missing]))
+    end
+    @test occursin("`addr.tags.x`", types_message([(tags = [(x = 1,)],)]))
+    @test occursin("`addr.zip`", types_message([(zip = 1,), (zip = "a",)]))          # an element type that is not concrete
+    @test occursin("`addr.city`", types_message([(city = "a", City = "b")]))
+    for col in ([(City = "Riga", geo = (LAT = 1.5,))], NamedTuple[(zip = 1,)], [Dict("zip" => 1)], Any[1], [missing], [1])
+        @test types_message(col) == ""
+    end
+    @test B.check_field_names(B.WriteField("j", "JSON", false), typeof((zip = 1,))) === nothing
+    # The path is also correct for a field from a Julia type.
+    @test B.infer_column("a", [(b = [(c = (d = 1,),)],)]).fields[1].fields[1].fields[1].path == "a.b.c.d"
+
     # Rows: the typed encoders (a tuple) and the encoders for wide tables (a vector) write the same text.
     fields = [B.WriteField("id", "INT64", false), B.WriteField("we\"ird", "STRING", false)]
     cols = AbstractVector[[1, 2], Union{Missing,String}["a", missing]]
@@ -275,6 +336,20 @@ end
             @test err isa ArgumentError && occursin("`nope`, `Nada`", err.msg) && occursin("proj.ds.target", err.msg)
             @test isempty(upload_requests())
 
+            # Two columns of the data that match one table column: one value would be lost.
+            for data in (DataFrame(id = [1], x = [0.5], ID = [2]), DataFrame(Id = [1], ID = [2]))
+                same = join(("`$n`" for n in names(data) if lowercase(n) == "id"), ", ")
+                reset_log!(server)
+                err = try
+                    bq_write_table(con, "ds.target", data; if_exists = :append)
+                catch e
+                    e
+                end
+                @test err isa ArgumentError &&
+                      occursin("matches the column `id` of table proj.ds.target: " * same, err.msg)
+                @test isempty(upload_requests())
+            end
+
             # A value that the column cannot accept: BigQuery loads nothing, and the error shows which row and why.
             err = try
                 bq_write_table(con, "ds.target", (id = ["12", "abc"],); if_exists = :append)
@@ -295,6 +370,75 @@ end
             @test [f["name"] for f in load_config()["schema"]["fields"]] == ["a", "b"]
             df = read_back("ds.target")
             @test names(df) == ["a", "b"] && df.a == [1, 2, 3] && isequal(df.b, ["x", missing, "z"])
+        end
+
+        @testset "the fields of a STRUCT" begin
+            sub(name, type) = Dict("name" => name, "type" => type, "mode" => "NULLABLE")
+            record(name, mode, subs...) = Dict("name" => name, "type" => "RECORD", "mode" => mode, "fields" => collect(subs))
+            schema = Dict("fields" => [
+                record("addr", "NULLABLE", sub("city", "STRING"), sub("zip", "STRING"),
+                       record("geo", "NULLABLE", sub("lat", "FLOAT"))),
+                record("items", "REPEATED", sub("id", "INTEGER"))])
+            add_table!(server, "ds.nested", schema, String[])
+            append(data) = bq_write_table(con, "ds.nested", data; if_exists = :append, progress = false)
+            function failure(data; kw...)
+                reset_log!(server)
+                try
+                    bq_write_table(con, "ds.nested", data; if_exists = :append, progress = false, kw...)
+                    ""
+                catch e
+                    e isa ArgumentError ? e.msg : rethrow()
+                end
+            end
+            sent() = String(gunzip(last(requests(server)).body))
+
+            line = "{\"addr\":{\"city\":\"Riga\",\"zip\":null,\"geo\":{\"lat\":1.5}},\"items\":[{\"id\":1}]}\n"
+            for (addr, items) in (((City = "Riga", GEO = (Lat = 1.5,)), [(ID = 1,)]),
+                                  (Dict("City" => "Riga", "geo" => Dict("LAT" => 1.5)), [Dict("Id" => 1)]),
+                                  (Dict(:CITY => "Riga", :Geo => Dict(:lat => 1.5)), [Dict(:ID => 1)]))
+                reset_log!(server)
+                @test append(DataFrame(addr = [addr], Items = [items])).rows == 1
+                @test sent() == line
+            end
+            df = read_back("ds.nested")
+            @test nrow(df) == 3 && all(a -> a.city == "Riga" && ismissing(a.zip) && a.geo.lat == 1.5, df.addr)
+
+            for (data, text) in (
+                    DataFrame(addr = [(City = "Riga", zip_code = "LV-1010")]) => "`addr.zip_code`; it has city, zip, geo",
+                    (addr = [(geo = (lng = 1.5,),)],) => "`addr.geo.lng`; it has lat",
+                    (items = [[(id = 1, qty = 2)]],) => "`items.qty`; it has id",
+                    (items = [[(id = 1, ID = 2)]],) => "matches the STRUCT field `items.id`")
+                @test occursin(text, failure(data))
+                @test isempty(upload_requests())            # The type of the column shows the error.
+            end
+            for (data, text) in (
+                    (addr = [Dict("zip_code" => "LV-1010")],) => "`addr.zip_code`; it has city, zip, geo",
+                    (addr = [Dict(:geo => Dict(:lng => 1.5))],) => "`addr.geo.lng`; it has lat",
+                    (items = [[Dict("id" => 1, "qty" => 2)]],) => "`items.qty`; it has id",
+                    (addr = Any[missing, (zip_code = "LV-1010",)],) => "`addr.zip_code`",
+                    (addr = [Dict("city" => "a", "City" => "b")],) => "matches the STRUCT field `addr.city`")
+                @test occursin(text, failure(data))
+            end
+            @test nrow(read_back("ds.nested")) == 3
+
+            # An incorrect row after the first chunks of the upload: no load job starts.
+            B.UPLOAD_CHUNK_BYTES[] = 256 * 1024
+            late = Any[Dict("city" => "x"^100) for _ in 1:20_000]
+            late[9_998] = Dict("town" => "Riga")
+            @test occursin("`addr.town`", failure((addr = late,); compress = false))
+            B.UPLOAD_CHUNK_BYTES[] = chunk_bytes
+            @test any(r -> r.method == "PUT", upload_requests()) && last_upload()[:done] === nothing
+            @test nrow(read_back("ds.nested")) == 3
+
+            # A new table, with the fields from the user.
+            spec = (addr = Dict("type" => "RECORD", "fields" => [Dict("name" => "city", "type" => "STRING")]),)
+            reset_log!(server)
+            bq_write_table(con, "ds.nested2", (addr = [(City = "Riga",)],); types = spec)
+            @test sent() == "{\"addr\":{\"city\":\"Riga\"}}\n"
+            for v in ((town = "Riga",), Dict("town" => "Riga"))
+                @test occursin("`addr.town`; it has city", failure((addr = [v],); if_exists = :replace, types = spec))
+                @test isempty(upload_requests())
+            end
         end
 
         @testset "a dataset that does not exist" begin

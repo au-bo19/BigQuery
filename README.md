@@ -233,6 +233,8 @@ BigQuery values arrive as the closest Julia type:
 - `BYTES` becomes `Vector{UInt8}`.
 - `ARRAY<T>` becomes `Vector{T}` and `STRUCT` becomes a `NamedTuple`.
 - `GEOGRAPHY`, `JSON` and `INTERVAL` become `String`.
+- `RANGE<T>` becomes a `String` such as `"[2020-01-01, UNBOUNDED)"`. `DATETIME`
+  bounds look like `2020-01-01T12:30:00.250000`, and `TIMESTAMP` bounds add a `Z`.
 - `NULL` becomes `missing`.
 
 A column's element type is `Union{Missing, T}` only when the result contains a

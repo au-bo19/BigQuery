@@ -172,6 +172,41 @@
             @test_throws BigQueryError bq_query(con, "BEGIN SELECT large; END"; method = :arrow, progress = false)
         end
 
+        @testset "missing rows are never ignored" begin
+            # No page token, but the response shows that there are more rows.
+            add_query!(server, "SELECT no token"; table = "ds.large", no_token = true)
+            res = B.run_query(con, "SELECT no token"; method = :rest, progress = false)
+            @test res.method == :rest
+            check_table(DataFrame(res), large)
+            # The same, and the first page has no rows.
+            add_query!(server, "SELECT no rows"; table = "ds.large", no_token = true, no_rows = true)
+            check_table(bq_query(con, "SELECT no rows"; method = :rest, progress = false), large)
+            # A script has no destination table. Thus the client cannot get the other rows.
+            add_query!(server, "BEGIN no token; END"; table = "ds.large", no_token = true, script = true)
+            err = try
+                bq_query(con, "BEGIN no token; END"; progress = false)
+            catch e
+                e
+            end
+            @test err isa BigQueryError && occursin("downloaded 10000 rows but the query produced 25000", err.message)
+            # A DML statement has no result rows, also if the response has a schema and a row count.
+            add_query!(server, "INSERT ds.large"; table = "ds.large", dml = 3,
+                       response = Dict("schema" => SCHEMA, "totalRows" => "3"))
+            res = B.run_query(con, "INSERT ds.large"; method = :rest, progress = false)
+            @test res.affected_rows == 3 && res.total_rows == 0
+
+            # bq_read_table: an empty first page, then all the rows.
+            add_table!(server, "ds.gap", SCHEMA, rest_rows(small); empty_pages = 1)
+            check_table(bq_read_table(con, "ds.gap"; method = :rest, progress = false), small)
+            add_table!(server, "ds.gap", SCHEMA, rest_rows(small); empty_pages = 1_000)
+            @test_throws BigQueryError bq_read_table(con, "ds.gap"; method = :rest, progress = false)
+            # `numRows` in the metadata can be different from the number of rows. This is not an error.
+            for num_rows in (0, 20, 80), no_total in (false, true)
+                add_table!(server, "ds.stale", SCHEMA, rest_rows(small); num_rows = num_rows, no_total = no_total)
+                check_table(bq_read_table(con, "ds.stale"; method = :rest, progress = false), small)
+            end
+        end
+
         @testset "request options" begin
             con2 = bq_connect("proj"; token = "t", endpoint = base, dataset = "other-proj.my_ds", location = "EU")
             reset_log!(server)
@@ -219,6 +254,51 @@
             @test_throws ArgumentError bq_query(con, "SELECT small"; params = (x = missing,))
             @test_throws ArgumentError bq_query(con, "SELECT small"; params = (x = Int[],))
             @test_throws ArgumentError bq_query(con, "SELECT small"; params = (x = 1 + 2im,))
+
+            # TIME keeps microseconds. NUMERIC keeps 9 decimal places, and BIGNUMERIC keeps 38.
+            sent(x) = (d = B.param_json(x); (d["parameterType"]["type"], d["parameterValue"]["value"]))
+            @test sent(Time(12, 34, 56, 123, 456)) == ("TIME", "12:34:56.123456")
+            @test sent(Time(1, 2, 3)) == ("TIME", "01:02:03.000000")
+            @test sent(Time(23, 59, 59, 999, 999, 999)) == ("TIME", "23:59:59.999999")
+            long = "-12345678901234567890.12345678901234567890123456789012345678"
+            @test sent(parse(BigFloat, long)) == ("BIGNUMERIC", long)
+            @test sent(bq_param(parse(BigFloat, long), "bignumeric")) == ("BIGNUMERIC", long)
+            @test sent(bq_param(parse(BigFloat, long), "NUMERIC")) == ("NUMERIC", "-12345678901234567890.123456789")
+            @test sent(big"1e30") == ("BIGNUMERIC", "1" * "0"^30)
+            @test sent(bq_param(0.1 + 0.2, "NUMERIC")) == ("NUMERIC", "0.3")
+            @test sent(bq_param(1.5e-7, "NUMERIC")) == ("NUMERIC", "0.00000015")
+            @test sent(bq_param(1.5e20, "BIGNUMERIC")) == ("BIGNUMERIC", "150000000000000000000")
+            @test sent(bq_param(7, "NUMERIC")) == ("NUMERIC", "7")
+            @test sent(bq_param(big(10)^30, "BIGNUMERIC")) == ("BIGNUMERIC", "1" * "0"^30)
+            @test sent(bq_param(2 // 3, "NUMERIC")) == ("NUMERIC", "0.666666667")
+            @test sent(bq_param(2 // 3, "BIGNUMERIC")) == ("BIGNUMERIC", "0." * "6"^37 * "7")
+            @test sent(bq_param("1.2345678901", "NUMERIC")) == ("NUMERIC", "1.2345678901")
+            @test sent(bq_param(big"1.5", "FLOAT64")) == ("FLOAT64", "1.5")
+            @test sent(bq_param(big(NaN), "FLOAT64")) == ("FLOAT64", "NaN")
+            @test sent(-Inf) == ("FLOAT64", "-inf")
+            for x in (big(NaN), big(Inf), bq_param(NaN, "NUMERIC"), bq_param(-Inf, "BIGNUMERIC"),
+                      bq_param(1 // 0, "NUMERIC"), [big"1.0", big(NaN)], bq_param([1.0, Inf], "ARRAY<NUMERIC>"))
+                err = try
+                    B.param_json(x)
+                catch e
+                    e
+                end
+                @test err isa ArgumentError && occursin("bq_param(x, \"FLOAT64\")", err.msg)
+            end
+
+            reset_log!(server)
+            bq_query(con, "SELECT small"; params = (
+                t = Time(12, 34, 56, 123, 456), big = parse(BigFloat, long),
+                nums = bq_param([big"0.1234567891", 0.1 + 0.2, 2, 1 // 3, "4.50", missing], "ARRAY<NUMERIC>"),
+                bigs = [big"0.1", big"2.5"], times = [Time(1, 2, 3, 4, 5)]))
+            p = Dict(q["name"] => q for q in JSON.parse(first(requests(server)).body)["queryParameters"])
+            array(name) = (p[name]["parameterType"]["arrayType"]["type"],
+                           [v["value"] for v in p[name]["parameterValue"]["arrayValues"]])
+            @test scalar("t") == ("TIME", "12:34:56.123456")
+            @test scalar("big") == ("BIGNUMERIC", long)
+            @test array("nums") == ("NUMERIC", ["0.123456789", "0.3", "2", "0.333333333", "4.50", nothing])
+            @test array("bigs") == ("BIGNUMERIC", ["0.1", "2.5"])
+            @test array("times") == ("TIME", ["01:02:03.004005"])
         end
 
         @testset "DBInterface" begin
@@ -297,6 +377,9 @@
             add_table!(server, "ds.a_view", SCHEMA, String[]; kind = "VIEW")
             add_query!(server, "SELECT * FROM `proj.ds.a_view`"; table = "ds.small")
             check_table(bq_read_table(con, "ds.a_view"; method = :rest), small)
+            add_table!(server, "ds.a_mv", SCHEMA, String[]; kind = "MATERIALIZED_VIEW")
+            add_query!(server, "SELECT * FROM `proj.ds.a_mv`"; table = "ds.small")
+            check_table(bq_read_table(con, "ds.a_mv"; method = :rest), small)
 
             with_default = bq_connect("proj"; token = "t", endpoint = base, dataset = "ds")
             check_table(bq_read_table(with_default, "small"; method = :rest), small)

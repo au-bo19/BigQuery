@@ -21,6 +21,7 @@ bq_param(value, type::AbstractString) = Param(value, uppercase(String(type)))
 param_type(::Bool) = "BOOL"
 param_type(::Integer) = "INT64"
 param_type(::AbstractFloat) = "FLOAT64"
+param_type(::BigFloat) = "BIGNUMERIC"
 param_type(::AbstractString) = "STRING"
 param_type(::Symbol) = "STRING"
 param_type(::Date) = "DATE"
@@ -36,8 +37,17 @@ function format_float(x::AbstractFloat)
     return string(Float64(x))
 end
 
+"The text of a number for a NUMERIC or BIGNUMERIC parameter, rounded to the scale of the type."
+function decimal_string(x::Union{Integer,AbstractFloat,Rational}, type::String)
+    isfinite(x) || throw(ArgumentError(
+        "a $type query parameter cannot be $x; use bq_param(x, \"FLOAT64\") " *
+        "(for an array, bq_param(values, \"ARRAY<FLOAT64>\"))"))
+    return sprint(write_decimal, WriteField("", type, false), x)
+end
+
 function param_string(x, type::String)
     x isa Bool && return x ? "true" : "false"
+    type in ("NUMERIC", "BIGNUMERIC") && x isa Union{Integer,AbstractFloat,Rational} && return decimal_string(x, type)
     x isa AbstractFloat && return format_float(x)
     x isa Date && return Dates.format(x, dateformat"yyyy-mm-dd")
     if x isa DateTime
@@ -45,7 +55,7 @@ function param_string(x, type::String)
                type == "DATE" ? Dates.format(x, dateformat"yyyy-mm-dd") :
                Dates.format(x, dateformat"yyyy-mm-dd HH:MM:SS.sss") * "+00:00"
     end
-    x isa Time && return Dates.format(x, dateformat"HH:MM:SS.sss")
+    x isa Time && return sprint(write_time, x)
     x isa Vector{UInt8} && return base64encode(x)
     return string(x)
 end

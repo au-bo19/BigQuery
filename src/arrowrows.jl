@@ -8,6 +8,11 @@
 const TimeUnit = Arrow.Meta.TimeUnit
 const DateUnit = Arrow.Meta.DateUnit
 
+# In Arrow, a RANGE is a struct with the fields `start` and `end`. A STRUCT from the
+# query can have the same shape. Only the REST schema shows the difference.
+const RangeBound = Union{Missing,Arrow.Date,Arrow.Timestamp}
+const RangeStruct = NamedTuple{(:start, :end),<:Tuple{RangeBound,RangeBound}}
+
 "The Julia type for an Arrow element type."
 function target_type(T::Type)
     T === Missing && return Missing
@@ -20,6 +25,9 @@ function target_type(T::Type)
     T <: Arrow.Decimal && return T.parameters[3] === Int128 ? Float64 : BigFloat
     T <: AbstractString && return String
     T <: Base.CodeUnits && return Vector{UInt8}
+    # Possibly a RANGE: keep the Arrow values, because DateTime drops the microseconds.
+    # `align_columns` converts them when it knows the type from the schema.
+    T <: RangeStruct && return T
     if T <: NamedTuple && isconcretetype(T)
         return NamedTuple{fieldnames(T),Tuple{map(target_type, fieldtypes(T))...}}
     end
@@ -33,6 +41,13 @@ end
     U === TimeUnit.MILLISECOND && return x
     U === TimeUnit.SECOND && return x * 1_000
     return fld(x, 1_000_000)
+end
+
+function timestamp_us(::Type{Arrow.Timestamp{U,TZ}}, x::Int64) where {U,TZ}
+    U === TimeUnit.MICROSECOND && return x
+    U === TimeUnit.MILLISECOND && return x * 1_000
+    U === TimeUnit.SECOND && return x * 1_000_000
+    return fld(x, 1_000)
 end
 
 @inline function time_ns(::Type{Arrow.Time{U,T}}, x::Int64) where {U,T}
@@ -76,7 +91,14 @@ end
 @inline cv(::Type{String}, x::AbstractString) = String(x)
 @inline cv(::Type{Vector{UInt8}}, x::Base.CodeUnits) = Vector{UInt8}(x)
 
+# A RANGE becomes the text that `range_text` makes from the REST value.
+cv(::Type{String}, x::RangeStruct) = "[$(bound_text(x[1])), $(bound_text(x[2])))"
+bound_text(::Missing) = "UNBOUNDED"
+bound_text(x::Arrow.Date) = string(cv(Date, x))
+bound_text(x::Arrow.Timestamp{U,TZ}) where {U,TZ} = range_bound_text(timestamp_us(typeof(x), x.x), TZ !== nothing)
+
 function cv(::Type{R}, x::NamedTuple) where {R<:NamedTuple}
+    fieldnames(R) == keys(x) || throw(ArgumentError("the STRUCT fields are different"))
     return R(ntuple(i -> cv(fieldtype(R, i), x[i]), fieldcount(R)))
 end
 
@@ -95,7 +117,7 @@ function _convert_column(::Type{R}, col::AbstractVector) where {R}
     i = 0
     for x in col
         i += 1
-        @inbounds out[i] = cv(R, x)
+        @inbounds out[i] = x isa R ? x : cv(R, x)
     end
     return out
 end
@@ -119,7 +141,8 @@ end
 """
 Put the Arrow columns in the sequence of the REST schema. Change their element
 types to the types from the REST decoder. Thus the download method does not change
-the shape of the result.
+the shape of the result. If a column cannot have the REST type, throw a
+`BigQueryError`. The caller can then use REST.
 """
 function align_columns(fields::Vector{Field}, names::Vector{Symbol}, cols::Vector{Any})
     out = Vector{Any}(undef, length(fields))
@@ -134,9 +157,11 @@ function align_columns(fields::Vector{Field}, names::Vector{Symbol}, cols::Vecto
         want = column_type(f)
         if eltype(col) !== want
             col = try
-                convert(Vector{want}, col)
-            catch
-                col   # a type that the package does not model: keep the Arrow column
+                _convert_column(want, col)
+            catch e
+                e isa InterruptException && rethrow()
+                throw(BigQueryError("cannot convert column `$(f.name)` from the Storage Read API type " *
+                                    "$(eltype(col)) to $want, the type that the REST API gives"))
             end
         end
         out[j] = col

@@ -135,15 +135,18 @@ end
 Return true if the statement has an `ORDER BY` at the top level. Then the row
 sequence is important, and the package reads the result on one stream.
 
-The function ignores comments, string literals, quoted identifiers and all the text
-in parentheses. Thus an `ORDER BY` in a window (`OVER (ORDER BY x)`), in a subquery
-or in an aggregate function does not count.
+The function ignores comments, string literals, quoted identifiers and the text in
+parentheses. Thus an `ORDER BY` in a window (`OVER (ORDER BY x)`), in a subquery or
+in an aggregate function does not count. But parentheses around the full query, as in
+`(SELECT ... ORDER BY x)` or `WITH a AS (...) (SELECT ... ORDER BY x)`, do not hide
+its `ORDER BY`. If the function is not sure, it returns true: this is only slower.
 """
 function has_order_by(sql::AbstractString)
     s = codeunits(String(sql))
     n = length(s)
     out = IOBuffer()
-    depth = 0
+    depth = 0               # does not include the parentheses around the full query
+    prev = UInt8(';')       # the last character at depth 0 that is not a space or a comment
     i = 1
     while i <= n
         c = s[i]
@@ -162,13 +165,17 @@ function has_order_by(sql::AbstractString)
         elseif c == UInt8('\'') || c == UInt8('"') || c == UInt8('`')
             i = skip_quoted(s, i)
             write(out, UInt8(' '))
+            depth == 0 && (prev = c)
         else
             if c == UInt8('(')
-                depth += 1
+                # A `(` at the start of a statement, or after the `)` of a WITH clause, starts
+                # the query. After other text, it starts a subquery or an argument list.
+                (depth > 0 || !(prev in (UInt8(';'), UInt8('('), UInt8(')')))) && (depth += 1)
             elseif c == UInt8(')')
                 depth = max(depth - 1, 0)
             end
             write(out, depth == 0 && c != UInt8(')') ? c : UInt8(' '))
+            (depth == 0 && !isspace(Char(c))) && (prev = c)
             i += 1
         end
     end
@@ -216,14 +223,29 @@ function destination_table(job)
     return TableRef(String(dest["projectId"]), String(dest["datasetId"]), String(dest["tableId"]))
 end
 
+# The texts of PERMISSION_DENIED errors that apply to the project, the API or the
+# connection. Other denials, such as "Access Denied: Table ...", apply to one table.
+const STORAGE_DENIED = Regex("readsessions\\.create|SERVICE_DISABLED|has not been used in project|" *
+    "API .*\\bdisabled|permission to use project|authentication scopes|" * NOT_GRPC_MESSAGE, "is")
+
+"Return true if the Storage API cannot work for all the tables of this connection."
+storage_unavailable(e) =
+    e isa GrpcError && (e.code == 12 || (e.code == 7 && occursin(STORAGE_DENIED, e.message)))
+
 function storage_fallback_warning(e)
     reason = sprint(showerror, e)
     length(reason) > 500 && (reason = first(reason, 500) * "...")
+    advice = if e isa GrpcError && e.code == 7 && !storage_unavailable(e)
+        "The denial applies to this table only. The next download tries the Storage API again."
+    else
+        """
+        The Storage API needs the `bigquery.readsessions.create` permission (role "BigQuery Read Session User")
+        on the billing project and HTTP/2 access to bigquerystorage.googleapis.com."""
+    end
     @warn """
     The BigQuery Storage Read API could not be used; falling back to the slower REST download.
     Reason: $reason
-    The Storage API needs the `bigquery.readsessions.create` permission (role "BigQuery Read Session User")
-    on the billing project and HTTP/2 access to bigquerystorage.googleapis.com.
+    $advice
     Pass `method = :rest` to skip this attempt.""" maxlog = 3
 end
 
@@ -251,11 +273,14 @@ function try_arrow(conn::Connection, method::Symbol, table::TableRef, fields::Ve
         (e isa GrpcError && e.code == 1) && rethrow()        # the call was cancelled
         clear!(progress)          # the warning must not start in the middle of the progress line
         storage_fallback_warning(e)
-        # A permission problem does not go away. Do not try again on each query.
-        (e isa GrpcError && e.code in (7, 12)) && (conn.storage_ok = false)
+        # This problem does not go away. Do not try again on each query.
+        storage_unavailable(e) && (conn.storage_ok = false)
         return nothing
     end
 end
+
+"The mean size of the `n` rows in `range` (the JSON text of a page), or 0 if there are no rows."
+mean_row_bytes(range, n::Int) = n == 0 ? 0 : length(range) / n
 
 function check_method(method::Symbol)
     method in (:auto, :arrow, :rest) ||
@@ -346,7 +371,10 @@ function run_query(conn::Connection, sql::AbstractString;
         first_cols = new_columns(fields)
         n1 = range === nothing ? 0 : decode_rows!(first_cols, fields, s, range)
         page_token = string(something(get(meta, "pageToken", nothing), ""))
-        inline = isempty(fields) || n1 >= total || isempty(page_token)
+        # The page token can be missing although rows are missing. Thus compare the row counts.
+        # A DML statement has no result rows, and its destination table is the changed table.
+        is_dml = isempty(page_token) && haskey(meta, "numDmlAffectedRows")
+        inline = isempty(fields) || n1 >= total || is_dml
 
         # jobs.query reports the bytes billed, but getQueryResults (the poll) does not. jobs.get
         # has them, and also the destination table that a bulk download needs.
@@ -384,7 +412,7 @@ function run_query(conn::Connection, sql::AbstractString;
         chunks = Vector{Any}[first_cols]
         if dest !== nothing
             append!(chunks, read_table_rest(conn, dest, fields, total; start = n1,
-                bytes_per_row = length(range) / max(n1, 1), concurrency = concurrency,
+                bytes_per_row = mean_row_bytes(range, n1), concurrency = concurrency,
                 page_size = page_size, progress = bar))
         else
             append!(chunks, read_query_pages(conn, job_project, job_id, job_location, fields, page_token, bar))
@@ -455,9 +483,9 @@ df = bq_read_table(con, "my_dataset.my_table"; columns = ["id", "amount"], where
 ```
 
 `columns` selects top-level columns. The result has the columns in the sequence of
-`columns`. `where` is a SQL filter that the server applies. For views and external
-tables, the package runs `SELECT ... FROM table`. Only that query bills bytes, and
-`show_billed` (refer to [`bq_query`](@ref)) controls its log message.
+`columns`. `where` is a SQL filter that the server applies. For views, materialized
+views and external tables, the package runs `SELECT ... FROM table`. Only that query
+bills bytes, and `show_billed` (refer to [`bq_query`](@ref)) controls its log message.
 """
 function bq_read_table(conn::Connection, table::AbstractString;
                        columns = nothing,
@@ -509,7 +537,8 @@ function bq_read_table(conn::Connection, table::AbstractString;
             compression = compression, concurrency = concurrency, page_size = page_size,
             progress = progress, show_billed = show_billed))
     end
-    kind in ("VIEW", "EXTERNAL") && return via_query()
+    # The package cannot download these kinds directly.
+    kind in ("VIEW", "MATERIALIZED_VIEW", "EXTERNAL") && return via_query()
 
     num_rows = parse_count(get(meta, "numRows", 0))
     bar = Progress(progress && where === nothing, num_rows)
@@ -533,18 +562,26 @@ function bq_read_table(conn::Connection, table::AbstractString;
             "selectedFields" => selected_param,
         ])
         s, page_meta, range = split_response(raw)
-        total = parse_count(get(page_meta, "totalRows", num_rows))
-        total == num_rows || set_total!(bar, total)
         first_cols = new_columns(fields)
         n1 = range === nothing ? 0 : decode_rows!(first_cols, fields, s, range)
+        # `num_rows` does not include the streaming buffer. Use it only if there is no
+        # `totalRows` and the page token shows that there are more rows.
+        reported = optional_count(get(page_meta, "totalRows", nothing))
+        last_page = isempty(something(get(page_meta, "pageToken", nothing), ""))
+        total = something(reported, last_page ? n1 : num_rows)
+        total == num_rows || set_total!(bar, total)
         settle!(bar, counter, n1)
         chunks = Vector{Any}[first_cols]
-        if n1 > 0 && n1 < total
+        if n1 < total
             append!(chunks, read_table_rest(conn, ref, fields, total; start = n1,
-                bytes_per_row = length(range) / n1, concurrency = concurrency,
+                bytes_per_row = mean_row_bytes(range, n1), concurrency = concurrency,
                 page_size = page_size, selected = selected_param, progress = bar))
         end
-        return finish(concat_chunks(chunks, length(fields)), :rest)
+        cols = concat_chunks(chunks, length(fields))
+        got = isempty(cols) ? 0 : length(first(cols))
+        (reported === nothing || got >= reported) || throw(BigQueryError(
+            "downloaded $got rows but the table has $reported; please retry"))
+        return finish(cols, :rest)
     finally
         finish!(bar)
     end

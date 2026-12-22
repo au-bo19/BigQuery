@@ -171,6 +171,112 @@ end
     @test B.decimal_to_float(-5, 0) == -5.0 && B.decimal_to_float(7, 30) == 7.0e-30
 end
 
+@testset "RANGE over REST and Arrow" begin
+    TS, DT = Fixtures.ArrowTS, Fixtures.ArrowDT
+    range_type(T) = NamedTuple{(:start, :end),Tuple{Union{Missing,T},Union{Missing,T}}}
+    RD, RT, RS = range_type(Date), range_type(DT), range_type(TS)
+    us = 1_577_836_800_000_000                # 2020-01-01T00:00:00Z
+    dates = Union{Missing,RD}[RD((Date(2020), Date(2020, 12, 31))), RD((Date(2020), missing)),
+                              RD((missing, Date(1, 1, 1))), RD((missing, missing)), missing]
+    datetimes = Union{Missing,RT}[RT((DT(us), DT(us + 1))), RT((DT(us + 250_000), missing)),
+                                  RT((missing, DT(-1))), RT((missing, missing)), missing]
+    stamps = Union{Missing,RS}[RS((TS(us), TS(us + 1))), RS((TS(us + 250_000), missing)),
+                               RS((missing, TS(-1))), RS((missing, missing)), missing]
+    rest = (
+        d = ["[2020-01-01, 2020-12-31)", "[2020-01-01, UNBOUNDED)", "[UNBOUNDED, 0001-01-01)",
+             "[UNBOUNDED, UNBOUNDED)", missing],
+        dt = ["[2020-01-01T00:00:00, 2020-01-01T00:00:00.000001)", "[2020-01-01T00:00:00.25, UNBOUNDED)",
+              "[UNBOUNDED, 1969-12-31T23:59:59.999999)", "[UNBOUNDED, UNBOUNDED)", missing],
+        ts = ["[$us, $(us + 1))", "[$(us + 250_000), UNBOUNDED)", "[UNBOUNDED, -1)",
+              "[UNBOUNDED, UNBOUNDED)", missing],
+    )
+    expected = (
+        d = rest.d,
+        dt = replace(rest.dt, "[2020-01-01T00:00:00.25, UNBOUNDED)" => "[2020-01-01T00:00:00.250000, UNBOUNDED)"),
+        ts = ["[2020-01-01T00:00:00Z, 2020-01-01T00:00:00.000001Z)", "[2020-01-01T00:00:00.250000Z, UNBOUNDED)",
+              "[UNBOUNDED, 1969-12-31T23:59:59.999999Z)", "[UNBOUNDED, UNBOUNDED)", missing],
+    )
+    function arrow_decode(fields, tbl)
+        io = IOBuffer()
+        Arrow.write(io, tbl)
+        return B.align_columns(fields, B.decode_arrow(take!(io))...)
+    end
+    function rest_decode(fields, rows)
+        body = JSON.json(rows)
+        cols = B.new_columns(fields)
+        B.decode_rows!(cols, fields, body, 1, ncodeunits(body))
+        return cols
+    end
+    v(x) = Dict("v" => x === missing ? nothing : x)
+    f(xs...) = Dict("f" => [v(x) for x in xs])
+
+    for (T, name, arrow) in (("DATE", :d, dates), ("DATETIME", :dt, datetimes), ("TIMESTAMP", :ts, stamps))
+        text, want = rest[name], expected[name]
+        range = Dict("name" => "r", "type" => "RANGE", "rangeElementType" => Dict("type" => T))
+        fields = B.parse_schema(Dict("fields" => Any[
+            range,
+            Dict("name" => "st", "type" => "RECORD", "fields" => Any[range, Dict("name" => "k", "type" => "INTEGER")]),
+            merge(range, Dict("name" => "rs", "mode" => "REPEATED")),
+            Dict("name" => "sts", "type" => "RECORD", "mode" => "REPEATED", "fields" => Any[range]),
+        ]))
+        R = nonmissingtype(eltype(arrow))
+        elements = R[x for x in arrow if x !== missing]
+        n = length(arrow)
+        tbl = (r = arrow,
+               st = [(r = x, k = Int64(i)) for (i, x) in enumerate(arrow)],
+               rs = [elements[1:min(i - 1, end)] for i in 1:n],
+               sts = [[(r = x,) for x in elements[1:min(i - 1, end)]] for i in 1:n])
+        texts = text[1:4]
+        rows = [f(text[i], f(text[i], string(i)), [v(x) for x in texts[1:i-1]],
+                  [v(f(x)) for x in texts[1:i-1]]) for i in 1:n]
+        a, r = arrow_decode(fields, tbl), rest_decode(fields, rows)
+        @test isequal(a[1], want)
+        @test isequal([x.r for x in a[2]], want)
+        @test a[3][5] == want[1:4] && [x.r for x in a[4][5]] == want[1:4]
+        for (x, y) in zip(a, r)
+            @test typeof(x) == typeof(y)
+            @test isequal(x, y)
+        end
+    end
+
+    # A STRUCT<start, end> has the same Arrow type as a RANGE, but it stays a STRUCT.
+    for (T, arrow, want) in (("DATE", dates, Date(2020)), ("TIMESTAMP", stamps, DateTime(2020)))
+        fields = B.parse_schema(Dict("fields" => Any[Dict("name" => "s", "type" => "RECORD", "fields" => Any[
+            Dict("name" => "start", "type" => T), Dict("name" => "end", "type" => T)])]))
+        col = arrow_decode(fields, (s = arrow,))[1]
+        @test col[1].start === want && col[2][:end] === missing && col[5] === missing
+        @test eltype(col) === B.column_type(fields[1])
+    end
+
+    # The REST decoder also accepts other formats. It does not change unknown text.
+    ts_text = "[2020-01-01T00:00:00Z, 2020-01-01T00:00:00.500000Z)"
+    @test B.range_text("[1.5778368E9, 1577836800.5)") == ts_text
+    @test B.range_text("[2020-01-01 00:00:00+00, 2020-01-01 00:00:00.5 UTC)") == ts_text
+    @test B.range_text(ts_text) == ts_text
+    for text in ("", "RANGE", "[2020-01-01, soon)", "[5)", "[99999999999999999999, UNBOUNDED)")
+        @test B.range_text(text) == text
+    end
+end
+
+@testset "Arrow column of an incorrect type" begin
+    fields(type) = B.parse_schema(Dict("fields" => Any[Dict("name" => "c", "type" => type)]))
+    err = try
+        B.align_columns(fields("INTEGER"), [:c], Any[["x"]])
+    catch e
+        e
+    end
+    @test err isa BigQueryError
+    @test all(occursin(err.message), ("`c`", "String", "Int64"))
+    @test_throws BigQueryError B.align_columns(fields("RANGE"), [:c], Any[[(a = 1,)]])
+    # NULL in an array, and different field names in a STRUCT.
+    repeated = B.parse_schema(Dict("fields" => Any[Dict("name" => "c", "type" => "INTEGER", "mode" => "REPEATED")]))
+    @test_throws BigQueryError B.align_columns(repeated, [:c], Any[[[1, missing]]])
+    record = B.parse_schema(Dict("fields" => Any[Dict("name" => "c", "type" => "RECORD", "fields" => Any[
+        Dict("name" => "a", "type" => "INTEGER")])]))
+    @test_throws BigQueryError B.align_columns(record, [:c], Any[[(b = 1,)]])
+    @test B.align_columns(record, [:c], Any[[(a = 1,)]])[1] isa Vector{B.column_type(record[1])}
+end
+
 @testset "ORDER BY at the top level" begin
     @test B.has_order_by("SELECT * FROM t ORDER BY x")
     @test B.has_order_by("SELECT a FROM t\nORDER\n  BY a DESC LIMIT 5")
@@ -187,6 +293,17 @@ end
     @test !B.has_order_by("SELECT 'order by' AS s, \"order by\" AS d, `order by` FROM t")
     @test !B.has_order_by("SELECT '''it's an order by''' AS s, 'a\\'order by' AS e FROM t")
     @test B.has_order_by("SELECT ')' AS p FROM t ORDER BY p")
+    # Parentheses around the full query do not hide its ORDER BY.
+    @test B.has_order_by("(SELECT * FROM t ORDER BY x)")
+    @test B.has_order_by("  -- note\n ( /* a */ (SELECT f(a) FROM t ORDER BY x LIMIT 5) ) ; -- end\n")
+    @test B.has_order_by("WITH a AS (SELECT 1), b AS (SELECT 2) (SELECT * FROM a ORDER BY x)")
+    @test B.has_order_by("(WITH a AS (SELECT 1) # note (\n ((SELECT * FROM a ORDER BY x)))")
+    @test B.has_order_by("CREATE TEMP FUNCTION f(x INT64) AS (x + 1); (SELECT f(a) FROM t ORDER BY a)")
+    @test !B.has_order_by("(SELECT * FROM t)")
+    @test !B.has_order_by("(SELECT * FROM (SELECT * FROM t ORDER BY x))")
+    @test !B.has_order_by("(SELECT ROW_NUMBER() OVER (ORDER BY b) AS r, `f`(ARRAY_AGG(x ORDER BY y)) FROM t)")
+    @test !B.has_order_by("(WITH c AS (SELECT * FROM t ORDER BY x) SELECT * FROM c)")
+    @test !B.has_order_by("WITH c AS ((SELECT * FROM t ORDER BY x)) (SELECT * FROM c)")
 end
 
 @testset "column assembly" begin

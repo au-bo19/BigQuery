@@ -15,6 +15,9 @@
 "A column (or a STRUCT field) of the table that the package writes."
 struct WriteField
     name::String
+    symbol::Symbol            # the name, ready for a search in a NamedTuple
+    folded::String            # the name in lower case
+    path::String              # the name with the names of its parents, for errors: `addr.city`
     type::String              # the BigQuery type name, in upper case
     kind::Kind
     isjson::Bool
@@ -27,7 +30,16 @@ end
 function WriteField(name::AbstractString, type::AbstractString, repeated::Bool,
                     fields::Vector{WriteField} = WriteField[]; definition = nothing)
     t = uppercase(String(type))
-    return WriteField(String(name), t, kind_of(t), t == "JSON", repeated, fields, definition)
+    n = String(name)
+    return WriteField(n, Symbol(n), lowercase(n), n, t, kind_of(t), t == "JSON", repeated,
+                      WriteField[at_path(s, n) for s in fields], definition)
+end
+
+"The same field, with a path below `parent`."
+function at_path(f::WriteField, parent::String)
+    path = parent * "." * f.name
+    return WriteField(f.name, f.symbol, f.folded, path, f.type, f.kind, f.isjson, f.repeated,
+                      WriteField[at_path(s, path) for s in f.fields], f.definition)
 end
 
 "A field from its REST description, as in the schema of a table."
@@ -178,6 +190,8 @@ function infer_fields(names::Vector{String}, cols::Vector{AbstractVector}, types
 end
 
 # --- encode values ----------------------------------------------------------
+
+const MAX_TYPED_COLUMNS = 32
 
 @noinline bad_value(f::WriteField, v) = throw(ArgumentError(
     "cannot write a value of type $(typeof(v)) to the $(describe(f)) column `$(f.name)`"))
@@ -368,17 +382,107 @@ function write_compact_json(io::IO, s::String)
     return nothing
 end
 
-record_get(v::NamedTuple, name::String) = (s = Symbol(name); haskey(v, s) ? v[s] : missing)
-record_get(v::AbstractDict, name::String) = get(() -> get(v, Symbol(name), missing), v, name)
+"""
+Find the STRUCT field for each name in the data. The rules are the same as for the
+columns: first the exact name, then the name without its letter case. Throw an error
+if a name is unknown, or if two names match the same field.
+"""
+function match_fields(f::WriteField, names)
+    found = Int[]
+    unknown = String[]
+    for key in names
+        name = string(key)
+        j = findfirst(s -> s.name == name, f.fields)
+        if j === nothing
+            folded = lowercase(name)
+            j = findfirst(s -> s.folded == folded, f.fields)
+        end
+        j === nothing ? push!(unknown, name) : push!(found, j)
+    end
+    isempty(unknown) || throw(ArgumentError(
+        "the STRUCT `$(f.path)` has no field named " * join(("`$(f.path).$u`" for u in unknown), ", ") *
+        "; it has " * join((s.name for s in f.fields), ", ")))
+    if !allunique(found)
+        j = first(j for j in found if count(==(j), found) > 1)
+        same = [string(key) for (key, i) in zip(names, found) if i == j]
+        throw(ArgumentError("more than one field of the data matches the STRUCT field `$(f.fields[j].path)`: " *
+                            join(("`$(f.path).$n`" for n in same), ", ")))
+    end
+    return found
+end
+
+"""
+Examine the field names in the element type `T` of a column, at all levels. Thus an
+incorrect name causes an error before the upload starts. The type does not show the
+names in a `Dict` or an `Any`. `write_record` examines these.
+"""
+function check_field_names(f::WriteField, T::Type)
+    (f.kind == K_RECORD && T !== Union{}) || return nothing
+    if T isa Union
+        check_field_names(f, T.a)
+        check_field_names(f, T.b)
+    elseif T <: AbstractVector
+        f.repeated && check_field_names(f, eltype(T))
+    elseif T <: NamedTuple
+        names = Base.unwrap_unionall(T).parameters[1]
+        names isa Tuple || return nothing
+        found = match_fields(f, names)
+        isconcretetype(T) || return nothing
+        for (j, S) in zip(found, fieldtypes(T))
+            check_field_names(f.fields[j], S)
+        end
+    end
+    return nothing
+end
+
+has_field(v::NamedTuple, f::WriteField) = haskey(v, f.symbol)
+has_field(v::AbstractDict{Symbol}, f::WriteField) = haskey(v, f.symbol)
+has_field(v::AbstractDict{String}, f::WriteField) = haskey(v, f.name)
+
+"Return true if each name in the record is the exact name of a field. This is the usual case, and it is fast."
+function names_match(f::WriteField, v::Union{NamedTuple,AbstractDict{Symbol},AbstractDict{String}})
+    n = 0
+    for sub in f.fields
+        n += has_field(v, sub)
+    end
+    return n == length(v)
+end
+names_match(::WriteField, v) = false      # other types of key
+
+write_field(io::IO, sub::WriteField, v::AbstractDict{Symbol}) = write_value(io, sub, get(v, sub.symbol, missing))
+write_field(io::IO, sub::WriteField, v::AbstractDict{String}) = write_value(io, sub, get(v, sub.name, missing))
+
+# The compiler knows the type of each value in a NamedTuple. A search by position keeps
+# that type, thus there is no dynamic dispatch. For a very wide STRUCT, the compiler
+# takes a very long time.
+write_field(io::IO, sub::WriteField, v::NamedTuple) =
+    length(v) <= MAX_TYPED_COLUMNS ? write_field(io, sub, v, Val(1)) :
+    write_value(io, sub, get(v, sub.symbol, missing))
+@inline function write_field(io::IO, sub::WriteField, v::NamedTuple{names}, ::Val{i}) where {names,i}
+    i > length(names) && return write_value(io, sub, missing)
+    names[i] === sub.symbol && return write_value(io, sub, getfield(v, i))
+    return write_field(io, sub, v, Val(i + 1))
+end
 
 function write_record(io::IO, f::WriteField, v)
     (v isa NamedTuple || v isa AbstractDict) || bad_value(f, v)
+    if names_match(f, v)
+        write_fields(sub -> write_field(io, sub, v), io, f)
+    else
+        found = Dict{String,Any}(f.fields[j].name => x for (j, x) in zip(match_fields(f, keys(v)), values(v)))
+        write_fields(sub -> write_field(io, sub, found), io, f)
+    end
+    return nothing
+end
+
+"Write a STRUCT. `write_sub(sub)` writes the value of each field."
+function write_fields(write_sub::F, io::IO, f::WriteField) where {F}
     write(io, UInt8('{'))
     for (j, sub) in enumerate(f.fields)
         j > 1 && write(io, UInt8(','))
         write_json_string(io, sub.name)
         write(io, UInt8(':'))
-        write_value(io, sub, record_get(v, sub.name))
+        write_sub(sub)
     end
     write(io, UInt8('}'))
     return nothing
@@ -525,8 +629,6 @@ function write_row(io::IO, encoders, i::Int)
     write(io, UInt8('}'), UInt8('\n'))
     return nothing
 end
-
-const MAX_TYPED_COLUMNS = 32
 
 function row_encoders(fields::Vector{WriteField}, cols::Vector{AbstractVector})
     encoders = Any[ColumnEncoder(f, c) for (f, c) in zip(fields, cols)]

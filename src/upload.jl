@@ -58,7 +58,10 @@ function existing_fields(conn::Connection, table::TableRef)
     return raw isa AbstractVector ? WriteField[WriteField(x) for x in raw] : WriteField[]
 end
 
-"Find the table column for each column of the data. BigQuery column names are not case-sensitive."
+"""
+Find the table column for each column of the data. BigQuery column names are not
+case-sensitive. Throw an error if a name is unknown, or if two names match the same column.
+"""
 function match_columns(table::TableRef, names::Vector{String}, table_fields::Vector{WriteField})
     exact = Dict(f.name => f for f in table_fields)
     folded = Dict(lowercase(f.name) => f for f in table_fields)
@@ -71,6 +74,14 @@ function match_columns(table::TableRef, names::Vector{String}, table_fields::Vec
     isempty(unknown) || throw(ArgumentError(
         "table $table has no column named " * join(("`$u`" for u in unknown), ", ") *
         "; it has " * join((f.name for f in table_fields), ", ")))
+    # Two values for one column are not possible: one of them would be lost.
+    matched = String[f.name for f in fields]
+    if !allunique(matched)
+        column = first(m for m in matched if count(==(m), matched) > 1)
+        same = [name for (name, m) in zip(names, matched) if m == column]
+        throw(ArgumentError("more than one column of the data matches the column `$column` of table $table: " *
+                            join(("`$n`" for n in same), ", ")))
+    end
     return fields
 end
 
@@ -340,9 +351,10 @@ A new table gets its column types from the Julia types: `Int` → `INT64`,
 When you append rows, the schema of the table controls how the function writes the
 values. Thus a `DateTime` column can go into a `DATETIME` column or a `TIMESTAMP`
 column, and the function does not use `types`. The function matches the columns
-by name. The table columns that are not in the data get `NULL`. A column of each
-type accepts text, and BigQuery parses it. Use text to write exact `NUMERIC`
-values or timestamps with microseconds.
+by name. The table columns that are not in the data get `NULL`. The same rules
+apply to the fields of a `STRUCT`, at all levels: a field that the table does not
+have causes an error. A column of each type accepts text, and BigQuery parses it.
+Use text to write exact `NUMERIC` values or timestamps with microseconds.
 
 Returns the full name of the table, the number of loaded rows and the job ID.
 """
@@ -377,6 +389,9 @@ function bq_write_table(conn::Connection, table::AbstractString, data;
                             "or `if_exists = :replace` to overwrite it", "duplicate", 0))
     else
         fields = match_columns(ref, names, existing)
+    end
+    for (f, c) in zip(fields, cols)
+        check_field_names(f, eltype(c))
     end
 
     job_id = "bqjl_" * string(uuid4())

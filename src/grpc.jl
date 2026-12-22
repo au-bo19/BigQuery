@@ -130,6 +130,8 @@ function cancel!(group::CancelGroup)
     return nothing
 end
 
+const NOT_GRPC_MESSAGE = "the server did not answer with gRPC"
+
 function header_value(headers, name::AbstractString)
     value = nothing
     for (k, v) in headers
@@ -183,7 +185,7 @@ function grpc_call(on_message, dl::Downloads.Downloader, url::AbstractString, to
     status = header_value(resp.headers, "grpc-status")
     if status === nothing
         code = resp.status == 401 ? 16 : resp.status == 403 ? 7 : resp.status == 404 ? 12 : 14
-        throw(GrpcError(code, "the server did not answer with gRPC (HTTP $(resp.status)); " *
+        throw(GrpcError(code, NOT_GRPC_MESSAGE * " (HTTP $(resp.status)); " *
                               "a proxy that does not support HTTP/2 can cause this"))
     end
     code = something(tryparse(Int, status), 2)

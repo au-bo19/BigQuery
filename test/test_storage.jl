@@ -100,6 +100,14 @@ end
             @test varint_field(create["message"], 3) == 8
         end
 
+        @testset "a query in parentheses keeps its sequence" begin
+            add_query!(rest, "(SELECT big ORDER BY id)"; table = "ds.big")
+            write_plan(grpc, healthy)
+            check_table(bq_query(con, "(SELECT big ORDER BY id)"; progress = false), truth)
+            create = only(filter(r -> r["method"] == "CreateReadSession", logged_requests(grpc)))
+            @test varint_field(create["message"], 3) == 1
+        end
+
         @testset "tiny network chunks" begin
             plan = copy(healthy)
             plan["ReadRows:" * prefix * "a"] = [step("a.bin"; chunk = 7)]
@@ -256,6 +264,29 @@ end
             clear_requests(grpc)
             res = @test_logs B.run_query(fresh, "SELECT big"; progress = false)
             @test res.method == :rest && isempty(logged_requests(grpc))
+
+            # A denial for one table: the next query tries the Storage API again.
+            plan["CreateReadSession"] = [step(nothing; status = 7,
+                message = "Access Denied: Table p:ds.secret: Permission bigquery.tables.getData denied")]
+            write_plan(grpc, plan)
+            fresh = bq_connect("billing-proj"; token = "tok", endpoint = MockBQ.url(rest),
+                               storage_endpoint = "http://127.0.0.1:$port", max_retries = 3, show_billed = false)
+            res = @test_logs (:warn, r"applies to this table only") B.run_query(fresh, "SELECT big"; progress = false)
+            @test res.method == :rest && fresh.storage_ok
+            check_table(DataFrame(res), truth)
+            write_plan(grpc, healthy)
+            res = @test_logs B.run_query(fresh, "SELECT big"; progress = false)
+            @test res.method == :arrow
+
+            for (code, message, unavailable) in [
+                    (12, "unknown method", true),
+                    (7, "BigQuery Storage API has not been used in project 1 before or it is disabled.", true),
+                    (7, B.NOT_GRPC_MESSAGE * " (HTTP 403)", true),
+                    (7, "Access Denied: Table p:ds.t: User does not have permission to query table p:ds.t", false),
+                    (14, B.NOT_GRPC_MESSAGE * " (HTTP 502)", false)]
+                @test B.storage_unavailable(B.GrpcError(code, message)) == unavailable
+            end
+            @test !B.storage_unavailable(ErrorException("bigquery.readsessions.create"))
 
             # The client cannot connect to the storage endpoint.
             offline = bq_connect("billing-proj"; token = "tok", endpoint = MockBQ.url(rest),

@@ -296,6 +296,60 @@ end
     return DateTime(y, m, d) + Dates.Millisecond(ns ÷ 1_000_000)
 end
 
+"""
+The text of a TIMESTAMP or DATETIME bound of a RANGE, from microseconds since the
+epoch. The text has six fractional digits, or none if the fraction is zero. A
+TIMESTAMP (`utc = true`) ends with `Z`.
+"""
+function range_bound_text(us::Int64, utc::Bool)
+    sec, frac = fldmod(us, 1_000_000)
+    text = string(datetime_from_unix_ms(sec * 1000))
+    frac == 0 || (text *= "." * lpad(string(frac), 6, '0'))
+    return utc ? text * "Z" : text
+end
+
+const RANGE_TEXT = r"^\[(.+), (.+)\)$"
+const RANGE_DATE = r"^\d{4}-\d\d-\d\d$"
+const RANGE_MICROS = r"^-?\d+$"
+const RANGE_SECONDS = r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$"
+const RANGE_DATETIME = r"^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z| ?UTC|\+00(?::?00)?)?$"
+
+# One bound in the text form of this package, or `nothing` if its format is not known.
+function range_bound(t::AbstractString)
+    (t == "UNBOUNDED" || occursin(RANGE_DATE, t)) && return String(t)
+    if occursin(RANGE_MICROS, t)
+        us = tryparse(Int64, t)
+        return us === nothing ? nothing : range_bound_text(us, true)
+    elseif occursin(RANGE_SECONDS, t)      # the old format, see `parse_timestamp`
+        x = parse(Float64, t)
+        return abs(x) < 1.0e12 ? range_bound_text(round(Int64, x * 1.0e6), true) : nothing
+    end
+    m = match(RANGE_DATETIME, t)
+    m === nothing && return nothing
+    frac = rpad(something(m[3], ""), 6, '0')
+    return string(m[1], "T", m[2], frac == "000000" ? "" : "." * frac, m[4] === nothing ? "" : "Z")
+end
+
+"""
+Change the REST text of a RANGE to the text that the Arrow decoder also makes:
+
+    [2020-01-01, UNBOUNDED)                                       RANGE<DATE>
+    [2020-01-01T00:00:00, 2020-01-01T12:30:00.250000)             RANGE<DATETIME>
+    [2020-01-01T00:00:00Z, 2020-01-01T12:30:00.250000Z)           RANGE<TIMESTAMP>
+
+The bounds of a RANGE<TIMESTAMP> arrive as integer microseconds, the same as a
+TIMESTAMP. The function also reads float seconds and formatted timestamps. If the
+format is not known, the text does not change.
+"""
+function range_text(text::String)
+    m = match(RANGE_TEXT, text)
+    m === nothing && return text
+    lo = range_bound(m[1])
+    hi = range_bound(m[2])
+    (lo === nothing || hi === nothing) && return text
+    return "[$lo, $hi)"
+end
+
 function scalar_value(kind::Kind, s::String, a::Int, b::Int, esc::Bool)
     kind == K_INT && return parse_int(s, a, b)
     kind == K_FLOAT && return parse_float(s, a, b)
@@ -307,10 +361,11 @@ function scalar_value(kind::Kind, s::String, a::Int, b::Int, esc::Bool)
     kind == K_DATETIME && return parse_datetime(s, a, b)
     kind == K_NUMERIC && return parse_float(s, a, b)
     kind == K_BIGNUMERIC && return parse(BigFloat, make_string(s, a, b, esc))
+    kind == K_RANGE && return range_text(make_string(s, a, b, esc))
     return make_string(s, a, b, esc)
 end
 
-# --- nested values (the slow procedure: STRUCT, ARRAY, unknown types) --------
+# --- nested values (the slow procedure: STRUCT, ARRAY, RANGE, unknown types) -
 
 # One value that is not repeated, or `missing`. `i` is at the start of the value.
 function read_single(f::Field, s::String, i::Int, n::Int)
@@ -382,7 +437,7 @@ end
     i = skip_ws(s, i, n)
     i <= n || scan_fail(s, i, "unexpected end of data")
     k = f.kind
-    if f.repeated || k == K_RECORD || k == K_RAW
+    if f.repeated || k == K_RECORD || k == K_RANGE || k == K_RAW
         v, i = read_value(f, s, i, n)::Tuple{Any,Int}
         push!(cols[j], v)
         return expect(s, i, n, UInt8('}'))

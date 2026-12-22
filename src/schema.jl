@@ -7,6 +7,7 @@
 #   BYTES -> Vector{UInt8}     NUMERIC   -> Float64
 #   STRUCT -> NamedTuple       BIGNUMERIC -> BigFloat
 #   ARRAY<T> -> Vector{T}      GEOGRAPHY / JSON / INTERVAL -> String
+#   RANGE<T> -> String, for example "[2020-01-01, UNBOUNDED)" (see `range_text`)
 #
 # A NULL becomes `missing`. A column gets the element type `Union{Missing,T}` only
 # if it contains a NULL.
@@ -24,6 +25,7 @@
     K_NUMERIC
     K_BIGNUMERIC
     K_RECORD
+    K_RANGE
     K_RAW
 end
 
@@ -50,7 +52,8 @@ function kind_of(typ::AbstractString)
     t == "NUMERIC" && return K_NUMERIC
     t == "BIGNUMERIC" && return K_BIGNUMERIC
     t in ("RECORD", "STRUCT") && return K_RECORD
-    return K_RAW   # For example RANGE. The package keeps the text.
+    t == "RANGE" && return K_RANGE
+    return K_RAW   # A type that this package does not model. The package keeps the text.
 end
 
 function scalar_type(kind::Kind)

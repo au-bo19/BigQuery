@@ -11,7 +11,9 @@ mutable struct Table
     schema::Any
     rows::Vector{String}      # the rows as `{"f":[...]}` text, ready to send
     kind::String
+    behaviour::Dict{Symbol,Any}
 end
+Table(schema, rows, kind) = Table(schema, rows, kind, Dict{Symbol,Any}())
 
 mutable struct Server
     http::Any
@@ -45,9 +47,14 @@ function error_response(status, reason, message)
         "errors" => Any[Dict("reason" => reason, "message" => message, "domain" => "global")])))
 end
 
-function add_table!(s::Server, key::String, schema, rows::Vector{String}; kind = "TABLE")
+"""
+Add a table. The keys of `behaviour`: `num_rows` (the `numRows` of the metadata),
+`empty_pages` (send no rows for this number of data requests), `no_total` (data
+responses have no `totalRows`).
+"""
+function add_table!(s::Server, key::String, schema, rows::Vector{String}; kind = "TABLE", behaviour...)
     lock(s.lock) do
-        s.tables[key] = Table(schema, rows, kind)
+        s.tables[key] = Table(schema, rows, kind, Dict{Symbol,Any}(behaviour))
     end
 end
 
@@ -55,26 +62,29 @@ end
 Set the behaviour of a SQL text. The keys of `behaviour`: `table` (the key of the
 result table), `error` (`(reason, message)`), `polls` (send "not complete" this
 number of times), `script` (no destination table), `dml` (the affected rows),
-`anonymous` (send an error for the destination table of the job).
+`response` (more keys for the response of a DML statement),
+`anonymous` (send an error for the destination table of the job), `no_token` (send no
+page token), `no_rows` (send no rows with the response to the query).
 """
 add_query!(s::Server, sql::String; kwargs...) = lock(() -> (s.queries[sql] = Dict{Symbol,Any}(kwargs)), s.lock)
 
 requests(s::Server) = lock(() -> copy(s.log), s.lock)
 reset_log!(s::Server) = lock(() -> empty!(s.log), s.lock)
 
-function page(s::Server, table::Table, start::Int, max_results::Int; with_schema = true)
+function page(s::Server, table::Table, start::Int, max_results::Int; with_schema = true,
+              with_token = true, with_total = true)
     total = length(table.rows)
     count = max(0, min(max_results, s.max_page_rows, total - start))
     rows = table.rows[start+1:start+count]
     io = IOBuffer()
     print(io, "{\"kind\":\"bigquery#mock\",")
     with_schema && print(io, "\"schema\":", JSON.json(table.schema), ",")
-    print(io, "\"totalRows\":\"", total, "\",")
+    with_total && print(io, "\"totalRows\":\"", total, "\",")
     if count > 0
         # The rows come first and the token after them, with unusual spaces. The client must not depend on the layout.
         print(io, "\"rows\": [", join(rows, " ,\n "), "] ,")
     end
-    start + count < total && print(io, "\"pageToken\":\"idx:", start + count, "\",")
+    with_token && start + count < total && print(io, "\"pageToken\":\"idx:", start + count, "\",")
     print(io, "\"jobComplete\":true}")
     return String(take!(io))
 end
@@ -214,13 +224,17 @@ function handle(s::Server, req::HTTP.Request)
         table = lock(() -> get(s.tables, key, nothing), s.lock)
         table === nothing && return error_response(404, "notFound", "Not found: Table $project:$key")
         if m.captures[3] === nothing
-            return json_response(200, Dict("schema" => table.schema, "numRows" => string(length(table.rows)),
+            return json_response(200, Dict("schema" => table.schema, "numRows" => string(get(table.behaviour, :num_rows, length(table.rows))),
                                            "type" => table.kind))
         end
         fail = lock(s.lock) do
             s.fail_data_requests > 0 ? (s.fail_data_requests -= 1; true) : false
         end
         fail && return error_response(503, "backendError", "Service unavailable, try again")
+        behaviour = table.behaviour
+        empty_page = lock(s.lock) do
+            get(behaviour, :empty_pages, 0) > 0 ? (behaviour[:empty_pages] -= 1; true) : false
+        end
         start = int_param(params, "startIndex", 0)
         selected = get(params, "selectedFields", "")
         if !isempty(selected)
@@ -231,7 +245,8 @@ function handle(s::Server, req::HTTP.Request)
             table = Table(Dict("fields" => table.schema["fields"][idx]),
                           [JSON.json(Dict("f" => JSON.parse(r)["f"][idx])) for r in table.rows], table.kind)
         end
-        return gzip_response(req, page(s, table, start, int_param(params, "maxResults", typemax(Int)); with_schema = false))
+        return gzip_response(req, page(s, table, start, empty_page ? 0 : int_param(params, "maxResults", typemax(Int));
+                                       with_schema = false, with_total = !get(behaviour, :no_total, false)))
     end
 
     return error_response(404, "notFound", "Not found: $path")
@@ -245,10 +260,12 @@ function query_page(s::Server, req, job, ref, start::Int, max_results::Int; bill
     extra = Dict{String,Any}("jobReference" => ref, "totalBytesProcessed" => "12345", "cacheHit" => false)
     billed && (extra["totalBytesBilled"] = BYTES_BILLED)
     if haskey(behaviour, :dml)
-        return json_response(200, merge(extra, Dict("jobComplete" => true, "numDmlAffectedRows" => string(behaviour[:dml]))))
+        return json_response(200, merge(extra, Dict("jobComplete" => true, "numDmlAffectedRows" => string(behaviour[:dml])),
+                                        get(behaviour, :response, Dict{String,Any}())))
     end
     table = lock(() -> s.tables[behaviour[:table]], s.lock)
-    body = page(s, table, start, max_results)
+    body = page(s, table, start, get(behaviour, :no_rows, false) ? 0 : max_results;
+                with_token = !get(behaviour, :no_token, false))
     # Put the job data into the page object.
     body = "{" * chop(JSON.json(extra); head = 1, tail = 1) * "," * chop(body; head = 1, tail = 0)
     return gzip_response(req, body)
