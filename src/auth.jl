@@ -1,5 +1,5 @@
-# Google credentials. These functions use the credentials to get an OAuth access
-# token. They are written in Julia, thus no external tool is necessary at run time.
+# Google credentials, and how to get an OAuth access token from them. This is all
+# written in Julia, so it needs no external tool at run time.
 
 const DEFAULT_SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 const GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
@@ -67,9 +67,9 @@ Base.show(io::IO, ::MetadataServer) = print(io, "metadata server (VM service acc
 Base.show(io::IO, ::GcloudCLI) = print(io, "gcloud CLI")
 
 """
-The quota project of the credentials, or `nothing`. Google APIs use this project for
-the quota and the billing of calls with user credentials. The Google client libraries
-send it in the `x-goog-user-project` header. This package does the same.
+The quota project of the credentials, or `nothing`. Google APIs charge calls made with
+user credentials to this project, for both quota and billing. The package sends it in
+the `x-goog-user-project` header, as the Google client libraries do.
 """
 quota_project(::Credentials) = nothing
 quota_project(c::AuthorizedUser) = c.quota_project_id
@@ -217,11 +217,11 @@ function fetch_token(c::GcloudCLI, dl::Downloads.Downloader)
     end
     token = String(strip(out))
     isempty(token) && throw(BigQueryError("`gcloud auth print-access-token` returned nothing.", "authError", 0))
-    # gcloud does not give the expiry time. Refresh the token well before the end of its one-hour life.
+    # gcloud does not report the expiry time. Refresh the token well before its one-hour life ends.
     return token, time() + 1500
 end
 
-# --- RS256 (the JWT signature of a service account) with the OpenSSL in Julia
+# --- RS256 (the JWT signature of a service account), with the OpenSSL that ships with Julia
 
 base64url(data::Vector{UInt8}) = replace(rstrip(base64encode(data), '='), '+' => '-', '/' => '_')
 base64url(s::AbstractString) = base64url(Vector{UInt8}(codeunits(String(s))))
@@ -257,7 +257,7 @@ function rs256_sign(pem::AbstractString, data::Vector{UInt8})
     end
 end
 
-# --- make credentials -------------------------------------------------------
+# --- find credentials -------------------------------------------------------
 
 optional_string(x) = (x isa AbstractString && !isempty(x)) ? String(x) : nothing
 
@@ -317,13 +317,13 @@ function well_known_adc_path()
 end
 
 """
-Find the credentials in the same sequence as the Google client libraries
+Look for credentials in the same order as the Google client libraries
 (Application Default Credentials):
 
-1. the file in the `GOOGLE_APPLICATION_CREDENTIALS` environment variable;
-2. the file that `gcloud auth application-default login` writes;
-3. the metadata server (on Google Cloud);
-4. an installed `gcloud` CLI.
+1. The file in the `GOOGLE_APPLICATION_CREDENTIALS` environment variable.
+2. The file that `gcloud auth application-default login` writes.
+3. The metadata server (on Google Cloud).
+4. An installed `gcloud` CLI.
 """
 function default_credentials(dl::Downloads.Downloader; scopes = DEFAULT_SCOPES)
     path = get(ENV, "GOOGLE_APPLICATION_CREDENTIALS", "")

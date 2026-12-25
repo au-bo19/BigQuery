@@ -1,5 +1,5 @@
-# Prepare a table for upload: select BigQuery types for the Julia columns, and
-# encode the rows as newline-delimited JSON. Load jobs use this format.
+# Prepare a table for upload: choose BigQuery types for the Julia columns, and encode
+# the rows as newline-delimited JSON, the format that load jobs read.
 #
 #   Bool -> BOOL               Date     -> DATE
 #   Integer -> INT64           DateTime -> TIMESTAMP (taken as UTC)
@@ -8,22 +8,22 @@
 #   String, Symbol, Char -> STRING
 #   Vector{T} -> ARRAY<T>      NamedTuple -> STRUCT
 #
-# `missing` and `nothing` become NULL. This mapping is the opposite of the mapping
-# in schema.jl, but not fully. DATETIME and NUMERIC values also arrive as DateTime
-# and Float64. Thus, to write these two types, you must ask for them.
+# `missing` and `nothing` become NULL. This is almost the reverse of the mapping in
+# schema.jl. The exceptions are DATETIME and NUMERIC, which also arrive as DateTime and
+# Float64. To write those two types, you must ask for them.
 
 "A column (or a STRUCT field) of the table that the package writes."
 struct WriteField
     name::String
-    symbol::Symbol            # the name, ready for a search in a NamedTuple
-    folded::String            # the name in lower case
-    path::String              # the name with the names of its parents, for errors: `addr.city`
-    type::String              # the BigQuery type name, in upper case
+    symbol::Symbol            # the name, ready for a NamedTuple lookup
+    folded::String            # the name in lowercase
+    path::String              # the name with its parents' names, for errors: `addr.city`
+    type::String              # the BigQuery type name, in uppercase
     kind::Kind
     isjson::Bool
     repeated::Bool
     fields::Vector{WriteField}
-    # The REST definition of the column, if the user gave one. The package makes the column with it.
+    # The REST definition of the column, if the user gave one. The column is created from it.
     definition::Union{Nothing,Dict{String,Any}}
 end
 
@@ -60,7 +60,7 @@ describe(f::WriteField) = f.repeated ? "ARRAY<$(f.type)>" : f.type
 
 function schema_json(f::WriteField)
     f.definition === nothing || return f.definition
-    # The type names that the API uses in its table descriptions.
+    # The type names that the API uses when it describes a table.
     type = f.kind == K_INT ? "INTEGER" : f.kind == K_FLOAT ? "FLOAT" : f.kind == K_BOOL ? "BOOLEAN" :
            f.kind == K_RECORD ? "RECORD" : f.type
     d = Dict{String,Any}("name" => f.name, "type" => type, "mode" => f.repeated ? "REPEATED" : "NULLABLE")
@@ -68,7 +68,7 @@ function schema_json(f::WriteField)
     return d
 end
 
-# --- select types -----------------------------------------------------------
+# --- choose types -----------------------------------------------------------
 
 strip_null(T::Type) = Base.nonnothingtype(nonmissingtype(T))
 
@@ -133,7 +133,7 @@ function infer_values(name::String, values)
         T = typeof(v)
         f = get!(() -> infer_type(name, T), by_type, T)
         if f === nothing
-            # The type does not identify the field (for example, a Vector{Any}). Examine the elements.
+            # The type does not say what the field is (for example, a Vector{Any}). Look at the elements.
             v isa AbstractVector || cannot_infer(name, T)
             el = infer_values(name, v)
             el === nothing && continue
@@ -148,7 +148,7 @@ end
 function infer_column(name::String, col::AbstractVector)
     f = infer_type(name, eltype(col))
     f === nothing || return f
-    # A column with only NULL values can have all types. STRING accepts all text in subsequent appends.
+    # A column of only NULLs could have any type. STRING accepts any text in later appends.
     return something(infer_values(name, col), WriteField(name, "STRING", false))
 end
 
@@ -164,7 +164,7 @@ function field_from_spec(name::String, spec)
             "like Dict(\"type\" => \"NUMERIC\", \"precision\" => 10, \"scale\" => 2)"))
         return WriteField(name, t, repeated)
     elseif spec isa AbstractDict
-        d = Dict{String,Any}(JSON.parse(JSON.json(spec)))      # string keys at all levels
+        d = Dict{String,Any}(JSON.parse(JSON.json(spec)))      # string keys at every level
         get(d, "type", nothing) isa AbstractString || throw(ArgumentError(
             "the description of column `$name` needs a \"type\" entry"))
         d["name"] = name
@@ -295,16 +295,16 @@ function plain_decimal(s::String)
     negative && (mantissa = mantissa[2:end])
     dot = findfirst(==('.'), mantissa)
     digits = dot === nothing ? mantissa : mantissa[1:dot-1] * mantissa[dot+1:end]
-    point = (dot === nothing ? length(mantissa) : dot - 1) + exponent    # the digits before the decimal point
+    point = (dot === nothing ? length(mantissa) : dot - 1) + exponent    # digits before the decimal point
     out = point <= 0 ? "0." * "0"^(-point) * digits :
           point >= length(digits) ? digits * "0"^(point - length(digits)) :
           digits[1:point] * "." * digits[point+1:end]
     return negative ? "-" * out : out
 end
 
-# NUMERIC keeps 9 decimal places, and BIGNUMERIC keeps 38. This function rounds the
-# values to that number of places, as a CAST does. A float such as 0.1 + 0.2 has
-# more digits than the type keeps.
+# NUMERIC keeps 9 decimal places, and BIGNUMERIC keeps 38. This function rounds values to
+# that many places, as a CAST does. A float such as 0.1 + 0.2 has more digits than the
+# type can keep.
 function write_decimal(io::IO, f::WriteField, v)
     scale = f.kind == K_NUMERIC ? 9 : 38
     if v isa Bool
@@ -326,10 +326,9 @@ function write_decimal(io::IO, f::WriteField, v)
     return nothing
 end
 
-# A JSON column accepts all JSON values. The package reads text as a JSON document,
-# because it also returns JSON columns as text. It writes the document again on one
-# line, and removes only the whitespace between the tokens. The numbers and the
-# strings do not change.
+# A JSON column accepts any JSON value. The package reads text as a JSON document,
+# because it also returns JSON columns as text. It writes the document back on one line
+# and removes only the whitespace between tokens. Numbers and strings do not change.
 function write_json_document(io::IO, f::WriteField, v)
     if v isa AbstractString
         text = String(v)
@@ -349,8 +348,8 @@ function write_json_document(io::IO, f::WriteField, v)
 end
 
 """
-Write the JSON text `s` without the whitespace between the tokens. In strings,
-write control characters as escapes. Then the document is always on one line.
+Write the JSON text `s` without the whitespace between tokens. Control characters in
+strings become escapes, so the document always fits on one line.
 """
 function write_compact_json(io::IO, s::String)
     instring = false
@@ -383,9 +382,9 @@ function write_compact_json(io::IO, s::String)
 end
 
 """
-Find the STRUCT field for each name in the data. The rules are the same as for the
-columns: first the exact name, then the name without its letter case. Throw an error
-if a name is unknown, or if two names match the same field.
+Find the STRUCT field for each name in the data. The rules are the same as for columns:
+try the exact name first, then ignore case. Throw an error if a name is unknown, or if
+two names match the same field.
 """
 function match_fields(f::WriteField, names)
     found = Int[]
@@ -412,9 +411,9 @@ function match_fields(f::WriteField, names)
 end
 
 """
-Examine the field names in the element type `T` of a column, at all levels. Thus an
-incorrect name causes an error before the upload starts. The type does not show the
-names in a `Dict` or an `Any`. `write_record` examines these.
+Check the field names in the element type `T` of a column, at every level. A wrong name
+then causes an error before the upload starts. The type of a `Dict` or an `Any` does not
+show the names, so `write_record` checks those.
 """
 function check_field_names(f::WriteField, T::Type)
     (f.kind == K_RECORD && T !== Union{}) || return nothing
@@ -447,14 +446,14 @@ function names_match(f::WriteField, v::Union{NamedTuple,AbstractDict{Symbol},Abs
     end
     return n == length(v)
 end
-names_match(::WriteField, v) = false      # other types of key
+names_match(::WriteField, v) = false      # any other key type
 
 write_field(io::IO, sub::WriteField, v::AbstractDict{Symbol}) = write_value(io, sub, get(v, sub.symbol, missing))
 write_field(io::IO, sub::WriteField, v::AbstractDict{String}) = write_value(io, sub, get(v, sub.name, missing))
 
-# The compiler knows the type of each value in a NamedTuple. A search by position keeps
-# that type, thus there is no dynamic dispatch. For a very wide STRUCT, the compiler
-# takes a very long time.
+# The compiler knows the type of each value in a NamedTuple. A lookup by position keeps
+# that type and avoids dynamic dispatch. For a very wide STRUCT, this takes too long to
+# compile.
 write_field(io::IO, sub::WriteField, v::NamedTuple) =
     length(v) <= MAX_TYPED_COLUMNS ? write_field(io, sub, v, Val(1)) :
     write_value(io, sub, get(v, sub.symbol, missing))
@@ -513,8 +512,8 @@ function write_single(io::IO, f::WriteField, v)
         write(io, base64encode(v))
         write(io, 0x22)
     elseif v isa AbstractString
-        # Text for a column of a different type goes to BigQuery, and BigQuery parses it.
-        # Use text to load exact NUMERIC values or timestamps with microseconds.
+        # Text for a column of another type goes to BigQuery as it is, and BigQuery parses it.
+        # This is how to load exact NUMERIC values or timestamps with microseconds.
         write_json_string(io, v)
     elseif k == K_INT
         if v isa Bool
@@ -562,7 +561,7 @@ function write_single(io::IO, f::WriteField, v)
     elseif k == K_NUMERIC || k == K_BIGNUMERIC
         write_decimal(io, f, v)
     else
-        bad_value(f, v)       # a type that this package does not model: accept only text
+        bad_value(f, v)       # a type that this package does not know: accept only text
     end
     return nothing
 end
@@ -572,7 +571,7 @@ function write_value(io::IO, f::WriteField, v)
     if !f.repeated
         write_single(io, f, v)
     elseif is_null(v)
-        write(io, "[]")       # In BigQuery, an array cannot be NULL. It can only be empty.
+        write(io, "[]")       # A BigQuery array cannot be NULL, only empty.
     else
         v isa AbstractVector || bad_value(f, v)
         write(io, UInt8('['))
@@ -591,7 +590,7 @@ end
 
 "One column, ready to encode. The type of the column is a type parameter. Thus the package writes each cell without dynamic dispatch."
 struct ColumnEncoder{C<:AbstractVector}
-    key::String               # `"name":`, as text that is ready to write
+    key::String               # `"name":`, ready to write
     field::WriteField
     col::C
 end
@@ -613,7 +612,7 @@ write_cells(io::IO, ::Tuple{}, i::Int) = nothing
     return write_cells(io, rest, i)
 end
 
-# Very wide tables: the compiler takes a very long time for a tuple of that length.
+# For very wide tables, a tuple of that length takes too long to compile.
 function write_cells(io::IO, encoders::Vector{Any}, i::Int)
     for (j, e) in enumerate(encoders)
         j > 1 && write(io, UInt8(','))

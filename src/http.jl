@@ -1,16 +1,15 @@
-# HTTP functions on the Downloads standard library (libcurl).
+# HTTP helpers on top of the Downloads standard library (libcurl).
 #
-# libcurl gives HTTP/2 (gRPC uses HTTP/2), gzip decompression and connection
-# reuse. Julia includes libcurl. Thus these functions add no dependency.
+# libcurl provides HTTP/2 (which gRPC needs), gzip decompression and connection reuse.
+# It ships with Julia, so these helpers add no dependency.
 
 """
     BigQueryError
 
-BigQuery (or the Google authentication service) can refuse a request. Then the
-package throws this error. `message` is the explanation from the server. `reason`
-is the error code from the server, for example `invalidQuery`, `notFound` or
-`accessDenied`. `status` is the HTTP status. It is 0 if the error did not come from
-an HTTP response.
+The error for a request that BigQuery (or the Google authentication service) refuses.
+`message` is the explanation from the server. `reason` is the error code from the
+server, for example `invalidQuery`, `notFound` or `accessDenied`. `status` is the HTTP
+status, or 0 if the error did not come from an HTTP response.
 """
 struct BigQueryError <: Exception
     message::String
@@ -45,8 +44,8 @@ const USER_AGENT = "BigQuery.jl/0.1 (gzip)"
 const GRPC_CONTENT_TYPE = "application/grpc"
 
 # CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE: use HTTP/2 on a plain-text connection.
-# The package uses this value only if the storage endpoint has an http:// URL
-# (tests and local emulators). Real endpoints select HTTP/2 through TLS.
+# This is only for a storage endpoint with an http:// URL (tests and local
+# emulators). Real endpoints negotiate HTTP/2 through TLS.
 const CURL_HTTP2_PRIOR_KNOWLEDGE = 5
 
 function is_grpc_request(headers)
@@ -63,11 +62,11 @@ const REQUEST_BODY_KEY = :BigQuery_request_body
 """
 Run `f()` (a `Downloads.request` call) with `body` as the request body.
 
-The downloader hook gives the body to libcurl as an in-memory POST
-(`CURLOPT_COPYPOSTFIELDS`). The package does not use the `input` stream of
-Downloads. That stream has a race condition on reused connections: libcurl can ask
-for data before the task that supplies the data starts. Then libcurl sends an empty
-body, and the request fails with "client read function EOF fail".
+The downloader hook hands the body to libcurl as an in-memory POST
+(`CURLOPT_COPYPOSTFIELDS`). The package does not use the `input` stream of Downloads,
+because it has a race condition on reused connections. libcurl can ask for data before
+the task that supplies it starts. libcurl then sends an empty body, and the request
+fails with "client read function EOF fail".
 """
 with_request_body(f, body::Vector{UInt8}) = task_local_storage(f, REQUEST_BODY_KEY, body)
 
@@ -76,12 +75,12 @@ function make_downloader()
     dl.easy_hook = function (easy, info)
         body = get(task_local_storage(), REQUEST_BODY_KEY, nothing)
         if body isa Vector{UInt8}
-            # Set the size first. libcurl copies that number of bytes immediately.
+            # Set the size first. libcurl copies that many bytes right away.
             Curl.setopt(easy, CURLOPT_POSTFIELDSIZE, length(body))
             Curl.setopt(easy, Curl.CURLOPT_COPYPOSTFIELDS, body)
         end
         if is_grpc_request(info.headers)
-            # A read stream can stay idle while the server limits the rate or prepares data.
+            # A read stream can stay idle while the server throttles it or prepares data.
             Curl.setopt(easy, Curl.CURLOPT_LOW_SPEED_TIME, 600)
             if startswith(info.url, "http://")
                 Curl.setopt(easy, Curl.CURLOPT_HTTP_VERSION, CURL_HTTP2_PRIOR_KNOWLEDGE)
@@ -139,7 +138,7 @@ function query_string(pairs)
     return join(parts, "&")
 end
 
-# Remove the query string. Then error messages do not show request parameters.
+# Remove the query string, so that error messages do not show request parameters.
 url_for_message(url::AbstractString) = String(first(split(url, '?')))
 
 function http_request(dl::Downloads.Downloader, method::AbstractString, url::AbstractString;
@@ -147,7 +146,7 @@ function http_request(dl::Downloads.Downloader, method::AbstractString, url::Abs
                       timeout::Real = Inf, on_bytes::Union{Nothing,Function} = nothing)
     out = IOBuffer()
     hdrs = Any[h for h in headers]
-    # `on_bytes` is a Downloads progress callback: it sees the bytes while they arrive.
+    # `on_bytes` is a Downloads progress callback. It sees the bytes as they arrive.
     resp = if body === nothing
         Downloads.request(url; method = method, output = out, headers = hdrs,
                           downloader = dl, throw = false, timeout = timeout, progress = on_bytes)
@@ -182,7 +181,7 @@ function parse_api_error(resp::HTTPResponse, what::AbstractString)
                 reason = string(something(get(err, "status", nothing), ""))
             end
         elseif err isa AbstractString
-            # OAuth errors have this format: {"error": "...", "error_description": "..."}
+            # OAuth errors look like this: {"error": "...", "error_description": "..."}
             reason = String(err)
             message = string(something(get(data, "error_description", nothing), err))
         end

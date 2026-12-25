@@ -3,9 +3,9 @@
 """
     bq_param(value, type)
 
-A query parameter with an explicit BigQuery type. Use it if the package cannot find
-the type from the Julia value: a `missing`, an empty array, or a `DateTime` for a
-`DATETIME` parameter (the default type is `TIMESTAMP`).
+A query parameter with an explicit BigQuery type. Use it when the package cannot infer
+the type from the Julia value, as with a `missing` or an empty array. Also use it to
+send a `DateTime` as a `DATETIME` parameter (the default type is `TIMESTAMP`).
 
 ```julia
 bq_query(con, "SELECT @d AS d, @x AS x"; params = (d = bq_param(now(), "DATETIME"), x = bq_param(missing, "INT64")))

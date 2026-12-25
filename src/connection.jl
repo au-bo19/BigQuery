@@ -1,8 +1,8 @@
 """
     BigQuery.Connection
 
-A connection to BigQuery: a billing project and credentials. To make a connection,
-use [`bq_connect`](@ref) or `DBInterface.connect(BigQuery.Connection, ...)`.
+A connection to BigQuery: a billing project and credentials. Create one with
+[`bq_connect`](@ref) or `DBInterface.connect(BigQuery.Connection, ...)`.
 """
 mutable struct Connection <: DBInterface.Connection
     project::String
@@ -13,10 +13,10 @@ mutable struct Connection <: DBInterface.Connection
     endpoint::String
     storage_endpoint::String
     max_retries::Int
-    # The package sets this field to false when the Storage Read API refuses a request.
-    # Then the subsequent queries go directly to REST. They do not try that API again.
+    # Set to false when the Storage Read API refuses a request. Later queries then go
+    # straight to REST and do not try that API again.
     storage_ok::Bool
-    # Log the bytes billed after each query. The default of the `show_billed` keyword.
+    # Log the bytes billed after each query. This is the default for the `show_billed` keyword.
     show_billed::Bool
     isopen::Bool
 end
@@ -31,30 +31,30 @@ end
 """
     bq_connect([project]; dataset, location, credentials, token, scopes, show_billed) -> Connection
 
-Connect to BigQuery. BigQuery bills the queries to `project`. If you do not give
-`project`, the package uses `GOOGLE_CLOUD_PROJECT` or the project in the credentials.
+Connect to BigQuery. Queries are billed to `project`. If you do not give `project`,
+the package uses `GOOGLE_CLOUD_PROJECT` or the project in the credentials.
 
 The package uses the first authentication method in this list that applies:
 
-* `token = "ya29..."`: an access token that you have. This can also be a function
-  with no arguments that returns a token. The package calls the function again
-  each time that it must have a new token.
+* `token = "ya29..."`: an access token that you already have. This can also be a
+  function that takes no arguments and returns a token. The package calls it again
+  whenever it needs a new token.
 * `credentials = "key.json"`: the path to a service account key, or to the file from
-  `gcloud auth application-default login`. A parsed `Dict` is also possible.
+  `gcloud auth application-default login`. A parsed `Dict` also works.
 * Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS`, the gcloud
   application-default login, the VM metadata server, and then the gcloud CLI.
 
 Other keywords:
 
-* `dataset`: the default dataset for table names without a dataset (`"dataset"` or
+* `dataset`: the default dataset for table names without one (`"dataset"` or
   `"project.dataset"`).
-* `location`: the job location, for example `"EU"` or `"us-central1"`. Usually,
-  BigQuery finds the location from the tables in the query.
-* `scopes`: the OAuth scopes for service account keys. To query tables that use
-  Google Sheets, add `"https://www.googleapis.com/auth/drive.readonly"`.
+* `location`: the job location, for example `"EU"` or `"us-central1"`. BigQuery can
+  usually work it out from the tables in the query.
+* `scopes`: the OAuth scopes for service account keys. To query tables that are backed
+  by Google Sheets, add `"https://www.googleapis.com/auth/drive.readonly"`.
 * `show_billed`: log the bytes billed after each query (`[ Info: Billed: 2.35 GB`).
-  The default is `true`, in scripts too. A query can override it with its own
-  `show_billed` keyword, and `con.show_billed = false` changes it later.
+  The default is `true`, even in scripts. A query can override it with its own
+  `show_billed` keyword. To change it later, set `con.show_billed = false`.
 
 # Examples
 ```julia
@@ -130,10 +130,10 @@ function check_open(conn::Connection)
 end
 
 """
-Send an authorized request with an optional JSON `payload`. Return the response if
-it is successful. After a temporary failure (a network error, 429/5xx or a rate
-limit), the function tries again. The time between the attempts increases
-exponentially. After a 401, the function gets a new access token one time.
+Send an authorized request with an optional JSON `payload`, and return the response if
+it succeeds. After a temporary failure (a network error, 429/5xx or a rate limit), the
+function tries again and waits exponentially longer each time. After a 401, it gets a
+new access token once.
 """
 function send_request(conn::Connection, method::AbstractString, url::AbstractString;
                       payload::Union{Nothing,Vector{UInt8}} = nothing,
@@ -174,8 +174,8 @@ function send_request(conn::Connection, method::AbstractString, url::AbstractStr
 end
 
 """
-Call the BigQuery REST API and return the raw response body. Refer to [`send_request`](@ref).
-`on_bytes` (a [`ByteCounter`](@ref), for example) sees the response bytes while they arrive.
+Call the BigQuery REST API and return the raw response body. See [`send_request`](@ref).
+`on_bytes` (for example, a [`ByteCounter`](@ref)) sees the response bytes as they arrive.
 """
 function api_call(conn::Connection, method::AbstractString, path::AbstractString;
                   query = (), body = nothing, on_bytes::Union{Nothing,Function} = nothing)

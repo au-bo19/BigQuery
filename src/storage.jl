@@ -1,5 +1,5 @@
-# The fast procedure: the BigQuery Storage Read API. The rows come as Arrow record
-# batches over a number of parallel gRPC streams.
+# The fast path: the BigQuery Storage Read API. The rows arrive as Arrow record batches
+# over several parallel gRPC streams.
 
 struct TableRef
     project::String
@@ -12,8 +12,8 @@ Base.show(io::IO, t::TableRef) = print(io, t.project, ".", t.dataset, ".", t.tab
 
 const STORAGE_SERVICE = "/google.cloud.bigquery.storage.v1.BigQueryRead/"
 
-# When the record batches in the buffer reach this size, decode them. Thus the raw
-# data and the decoded data are never both in memory in full.
+# Decode the buffered record batches when they reach this size. This way, the raw data and
+# the decoded data are never both fully in memory.
 const ARROW_FLUSH_BYTES = 32 * 1024 * 1024
 
 function create_read_session(conn::Connection, table::TableRef; max_streams::Integer,
@@ -41,8 +41,8 @@ function create_read_session(conn::Connection, table::TableRef; max_streams::Int
                 reauthed = true
                 continue
             end
-            # Only a small number of attempts here. If the Storage API is not available
-            # (firewall, proxy), the caller must get to the REST procedure quickly.
+            # Only a few attempts here. If the Storage API is not reachable (firewall, proxy), the
+            # caller should fall back to REST quickly.
             (grpc_retryable(e) && attempt <= min(conn.max_retries, 2)) || rethrow()
             sleep(retry_delay(attempt))
         end
@@ -50,9 +50,8 @@ function create_read_session(conn::Connection, table::TableRef; max_streams::Int
 end
 
 """
-Read one stream to its end. Return a vector of decoded chunks `(names, columns)`.
-If the stream stops too early, the function starts it again from the last row that
-it received.
+Read one stream to its end, and return a vector of decoded chunks `(names, columns)`.
+If the stream breaks early, the function resumes it after the last row it received.
 """
 function read_stream(conn::Connection, stream::String, schema::Vector{UInt8},
                      progress::Progress, cancel::CancelGroup)
@@ -113,9 +112,9 @@ unwrap_task_error(e) = e isa TaskFailedException ? unwrap_task_error(e.task.exce
                        (e isa CompositeException && !isempty(e.exceptions)) ? unwrap_task_error(first(e.exceptions)) : e
 
 """
-Download `table` through the Storage Read API. Return its columns in the sequence
-of `fields`. With `ordered = true`, the function uses one stream. This keeps the
-row sequence of the table (the result of an `ORDER BY`).
+Download `table` through the Storage Read API. Return its columns in the order of
+`fields`. With `ordered = true`, the function uses a single stream, which keeps the row
+order of the table (the result of an `ORDER BY`).
 """
 function read_table_arrow(conn::Connection, table::TableRef, fields::Vector{Field};
                           ordered::Bool = false, max_streams::Integer = 8,
@@ -125,14 +124,14 @@ function read_table_arrow(conn::Connection, table::TableRef, fields::Vector{Fiel
     session = create_read_session(conn, table;
         max_streams = ordered ? 1 : max_streams, compression = compression,
         selected_fields = selected_fields, row_restriction = row_restriction)
-    isempty(session.streams) && return new_columns(fields)   # there is no data to read
+    isempty(session.streams) && return new_columns(fields)   # there is nothing to read
 
     cancel = CancelGroup()
     tasks = map(session.streams) do stream
         Threads.@spawn try
             read_stream(conn, stream, session.arrow_schema, progress, cancel)
         catch
-            cancel!(cancel)      # one stream failed: stop the other streams immediately
+            cancel!(cancel)      # one stream failed: stop the others immediately
             rethrow()
         end
     end

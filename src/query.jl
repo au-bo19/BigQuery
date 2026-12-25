@@ -1,21 +1,20 @@
-# Run queries and make the results.
+# Run queries and build the results.
 
-# The number of rows that the query request asks for. If the result has fewer rows,
-# one request is sufficient. If it has more rows, the package downloads all the rows
-# after the query.
+# The number of rows that the query request asks for. A result with fewer rows needs only
+# that one request. If there are more rows, the package downloads all of them after the
+# query.
 const FIRST_PAGE_ROWS = 10_000
 const POLL_TIMEOUT_MS = 10_000
 
 """
     BigQuery.QueryResult
 
-The result of `DBInterface.execute`: the result columns and data about the job. It
-is a Tables.jl table, thus `DataFrame(result)` (or a different sink) works.
-Important fields: `job_id`, `location`, `total_rows`, `affected_rows` (for DML
-statements), `bytes_processed`, `bytes_billed`, `cache_hit` and `method`. `method`
-shows how the package downloaded the rows: `:inline`, `:arrow` or `:rest`.
-`bytes_billed` is what on-demand pricing charges for; it is `nothing` when
-BigQuery does not report it.
+The result of `DBInterface.execute`: the result columns, and information about the job.
+It is a Tables.jl table, so `DataFrame(result)` (or any other sink) works.
+Useful fields: `job_id`, `location`, `total_rows`, `affected_rows` (for DML statements),
+`bytes_processed`, `bytes_billed`, `cache_hit` and `method`. `method` shows how the rows
+were downloaded: `:inline`, `:arrow` or `:rest`. `bytes_billed` is what on-demand
+pricing charges for. It is `nothing` if BigQuery does not report it.
 """
 struct QueryResult
     names::Vector{Symbol}
@@ -132,21 +131,22 @@ function skip_quoted(s::AbstractVector{UInt8}, i::Int)
 end
 
 """
-Return true if the statement has an `ORDER BY` at the top level. Then the row
-sequence is important, and the package reads the result on one stream.
+Return true if the statement has an `ORDER BY` at the top level. In that case the row
+order matters, and the package reads the result on one stream.
 
-The function ignores comments, string literals, quoted identifiers and the text in
-parentheses. Thus an `ORDER BY` in a window (`OVER (ORDER BY x)`), in a subquery or
-in an aggregate function does not count. But parentheses around the full query, as in
-`(SELECT ... ORDER BY x)` or `WITH a AS (...) (SELECT ... ORDER BY x)`, do not hide
-its `ORDER BY`. If the function is not sure, it returns true: this is only slower.
+The function ignores comments, string literals, quoted identifiers and anything in
+parentheses. An `ORDER BY` in a window (`OVER (ORDER BY x)`), a subquery or an
+aggregate function therefore does not count. Parentheses around the whole query do not
+hide its `ORDER BY`, as in `(SELECT ... ORDER BY x)` or
+`WITH a AS (...) (SELECT ... ORDER BY x)`. If the function is not sure, it returns true,
+which is only slower.
 """
 function has_order_by(sql::AbstractString)
     s = codeunits(String(sql))
     n = length(s)
     out = IOBuffer()
-    depth = 0               # does not include the parentheses around the full query
-    prev = UInt8(';')       # the last character at depth 0 that is not a space or a comment
+    depth = 0               # not counting parentheses around the whole query
+    prev = UInt8(';')       # the last character at depth 0 that is not a space or part of a comment
     i = 1
     while i <= n
         c = s[i]
@@ -168,8 +168,8 @@ function has_order_by(sql::AbstractString)
             depth == 0 && (prev = c)
         else
             if c == UInt8('(')
-                # A `(` at the start of a statement, or after the `)` of a WITH clause, starts
-                # the query. After other text, it starts a subquery or an argument list.
+                # A `(` at the start of a statement, or after the `)` of a WITH clause, opens the
+                # query itself. After anything else, it opens a subquery or an argument list.
                 (depth > 0 || !(prev in (UInt8(';'), UInt8('('), UInt8(')')))) && (depth += 1)
             elseif c == UInt8(')')
                 depth = max(depth - 1, 0)
@@ -223,8 +223,8 @@ function destination_table(job)
     return TableRef(String(dest["projectId"]), String(dest["datasetId"]), String(dest["tableId"]))
 end
 
-# The texts of PERMISSION_DENIED errors that apply to the project, the API or the
-# connection. Other denials, such as "Access Denied: Table ...", apply to one table.
+# Texts of PERMISSION_DENIED errors that are about the project, the API or the
+# connection. Other denials, such as "Access Denied: Table ...", are about one table.
 const STORAGE_DENIED = Regex("readsessions\\.create|SERVICE_DISABLED|has not been used in project|" *
     "API .*\\bdisabled|permission to use project|authentication scopes|" * NOT_GRPC_MESSAGE, "is")
 
@@ -252,10 +252,10 @@ end
 """
 Try the Storage Read API. Return `nothing` if the caller must use REST.
 
-With `method = :auto`, a failure of the fast procedure causes a warning, and the
-caller then uses REST. Examples of failures: no permission, no HTTP/2, a data type
-that Arrow.jl cannot decode, or a row count that is different from `expected_rows`.
-With `method = :arrow`, a failure is an error.
+With `method = :auto`, a failure of the fast path causes a warning, and the caller falls
+back to REST. Possible failures are a missing permission, no HTTP/2, a data type that
+Arrow.jl cannot decode, or a row count that differs from `expected_rows`. With
+`method = :arrow`, a failure is an error.
 """
 function try_arrow(conn::Connection, method::Symbol, table::TableRef, fields::Vector{Field};
                    expected_rows::Union{Nothing,Int} = nothing,
@@ -273,7 +273,7 @@ function try_arrow(conn::Connection, method::Symbol, table::TableRef, fields::Ve
         (e isa GrpcError && e.code == 1) && rethrow()        # the call was cancelled
         clear!(progress)          # the warning must not start in the middle of the progress line
         storage_fallback_warning(e)
-        # This problem does not go away. Do not try again on each query.
+        # This problem will not go away, so do not try again on every query.
         storage_unavailable(e) && (conn.storage_ok = false)
         return nothing
     end
@@ -313,7 +313,7 @@ function run_query(conn::Connection, sql::AbstractString;
         "useQueryCache" => use_cache,
         "timeoutMs" => POLL_TIMEOUT_MS,
         "maxResults" => FIRST_PAGE_ROWS,
-        "requestId" => string(uuid4()),       # with this ID, a second POST of the same request is safe
+        "requestId" => string(uuid4()),       # makes it safe to POST the same request twice
         "formatOptions" => Dict{String,Any}("useInt64Timestamp" => true),
     )
     location === nothing || (body["location"] = String(location))
@@ -330,8 +330,8 @@ function run_query(conn::Connection, sql::AbstractString;
     # One line for the whole call: "running query (12s)" while BigQuery works, then the rows.
     bar = Progress(progress, -1)
     try
-        # The bytes of the response with the first page give the first estimate of the rows per
-        # byte. The query responses do not count as rows in flight: most of them have no rows.
+        # The response with the first page gives the first estimate of rows per byte. Query
+        # responses do not count as rows in flight, because most of them have no rows.
         counter = byte_counter(bar; inflight = false)
         s, meta, range = split_response(api_call(conn, "POST", project_path * "/queries";
                                                  body = body, on_bytes = counter))
@@ -347,7 +347,7 @@ function run_query(conn::Connection, sql::AbstractString;
             loc isa AbstractString && (job_location = String(loc))
         end
 
-        # A long query: wait for it, one poll at a time.
+        # A long query: poll until it is complete.
         try
             while get(meta, "jobComplete", false) !== true
                 isempty(job_id) && throw(BigQueryError("BigQuery did not return a job reference for an unfinished query"))
@@ -361,7 +361,7 @@ function run_query(conn::Connection, sql::AbstractString;
                 s, meta, range = split_response(raw)
             end
         catch e
-            # Ctrl-C during the wait: cancel the query. Then it does not continue, and BigQuery does not bill it.
+            # Ctrl-C during the wait: cancel the query, so that it does not keep running and cost money.
             (e isa InterruptException && !isempty(job_id)) && cancel_job(conn, job_project, job_id, job_location)
             rethrow()
         end
@@ -371,13 +371,13 @@ function run_query(conn::Connection, sql::AbstractString;
         first_cols = new_columns(fields)
         n1 = range === nothing ? 0 : decode_rows!(first_cols, fields, s, range)
         page_token = string(something(get(meta, "pageToken", nothing), ""))
-        # The page token can be missing although rows are missing. Thus compare the row counts.
-        # A DML statement has no result rows, and its destination table is the changed table.
+        # The page token can be absent even when rows are missing, so compare the row counts.
+        # A DML statement has no result rows, and its destination table is the table it changed.
         is_dml = isempty(page_token) && haskey(meta, "numDmlAffectedRows")
         inline = isempty(fields) || n1 >= total || is_dml
 
         # jobs.query reports the bytes billed, but getQueryResults (the poll) does not. jobs.get
-        # has them, and also the destination table that a bulk download needs.
+        # has them, and also has the destination table that a bulk download needs.
         billed = optional_count(get(meta, "totalBytesBilled", nothing))
         job = (isempty(job_id) || (inline && billed !== nothing)) ? nothing :
               get_job(conn, job_project, job_id, job_location)
@@ -392,7 +392,7 @@ function run_query(conn::Connection, sql::AbstractString;
         show_billed && report_billed(billed, stats.cache_hit)
         inline && return make_result(fields, first_cols; stats..., method = :inline)
 
-        # The first page did not contain all the rows: download them in bulk.
+        # The first page did not hold all the rows, so download them in bulk.
         isempty(job_id) && throw(BigQueryError("BigQuery returned a partial result without a job to page through"))
         dest = job === nothing ? nothing : destination_table(job)
         set_total!(bar, total)
@@ -430,7 +430,7 @@ end
 """
     bq_query(con, sql; params, method, progress, ...) -> DataFrame
 
-Run a GoogleSQL query. Return the full result as a `DataFrame`, for all result sizes.
+Run a GoogleSQL query and return the whole result as a `DataFrame`, whatever its size.
 
 ```julia
 df = bq_query(con, "SELECT name, SUM(number) AS n FROM `bigquery-public-data.usa_names.usa_1910_2013` GROUP BY name")
@@ -440,32 +440,31 @@ df = bq_query(con, "SELECT * FROM my_dataset.events WHERE day = @day AND country
 
 Keywords:
 
-* `params`: the query parameters. Use a `NamedTuple`/`Dict` for `@name`
-  placeholders, and a `Tuple`/`Vector` for `?` placeholders. For explicit types,
-  refer to [`bq_param`](@ref).
-* `method`: how the package downloads large results. `:auto` (the default) uses
-  the Storage Read API. If that API is not available, it uses REST pages. `:arrow`
-  and `:rest` select one of the two methods.
-* `progress`: show a progress line on stderr when the call takes longer than a
-  second: the time while BigQuery runs the query, then the rows downloaded. The
-  default is true in interactive sessions.
-* `show_billed`: when the query finishes, log the bytes billed
+* `params`: the query parameters. Use a `NamedTuple`/`Dict` for `@name` placeholders,
+  and a `Tuple`/`Vector` for `?` placeholders. To set the types yourself, see
+  [`bq_param`](@ref).
+* `method`: how to download large results. `:auto` (the default) uses the Storage Read
+  API, and falls back to REST pages if that API is not available. `:arrow` and `:rest`
+  force one of the two methods.
+* `progress`: show a progress line on stderr if the call takes longer than a second. The
+  line shows the elapsed time while BigQuery runs the query, then the rows downloaded.
+  The default is true in interactive sessions.
+* `show_billed`: log the bytes billed when the query finishes
   (`[ Info: Billed: 2.35 GB`). The default is the `show_billed` setting of the
-  connection, which is `true` unless `bq_connect` was told otherwise. The number is
-  also in the `bytes_billed` field of `DBInterface.execute`.
+  connection, which is `true` unless you change it. The number is also in the
+  `bytes_billed` field of the result of `DBInterface.execute`.
 * `max_streams`: the number of parallel Storage API streams (default 8).
 * `compression`: the Storage API compression: `:zstd` (default), `:lz4` or `:none`.
-* `concurrency`, `page_size`: the number of parallel requests, and the rows in
-  each request, for REST pages.
-* `dataset`, `location`: use these values for this query, not the defaults of the
-  connection.
-* `use_cache`: permit BigQuery to use its query cache (default `true`).
-* `max_bytes_billed`: if the query bills more than this, BigQuery does not run it.
-  The query fails.
+* `concurrency`, `page_size`: for REST pages, the number of parallel requests and the
+  number of rows in each request.
+* `dataset`, `location`: override the defaults of the connection for this query.
+* `use_cache`: let BigQuery use its query cache (default `true`).
+* `max_bytes_billed`: a limit on the bytes billed. If the query would bill more than
+  this, it fails and BigQuery does not run it.
 * `labels`: the job labels.
 
-Statements that return no rows (DDL, DML) give an empty `DataFrame`. To get the
-number of affected rows, use `DBInterface.execute`.
+Statements that return no rows (DDL, DML) give an empty `DataFrame`. To get the number
+of affected rows, use `DBInterface.execute`.
 """
 bq_query(conn::Connection, sql::AbstractString; kwargs...) = to_dataframe(run_query(conn, sql; kwargs...))
 
@@ -474,18 +473,18 @@ quote_identifier(name::AbstractString) = "`" * replace(name, "`" => "\\`") * "`"
 """
     bq_read_table(con, table; columns, where, method, progress, ...) -> DataFrame
 
-Download a table directly, without a query. If the package can use the Storage
-Read API or REST pages, there is no query cost.
+Download a table directly, without a query. There is no query cost if the package can
+use the Storage Read API or REST pages.
 
 ```julia
 df = bq_read_table(con, "my-project.my_dataset.my_table")
 df = bq_read_table(con, "my_dataset.my_table"; columns = ["id", "amount"], where = "amount > 100")
 ```
 
-`columns` selects top-level columns. The result has the columns in the sequence of
-`columns`. `where` is a SQL filter that the server applies. For views, materialized
-views and external tables, the package runs `SELECT ... FROM table`. Only that query
-bills bytes, and `show_billed` (refer to [`bq_query`](@ref)) controls its log message.
+`columns` selects top-level columns, and the result keeps the order you give. `where` is
+a SQL filter that the server applies. For views, materialized views and external tables,
+the package runs `SELECT ... FROM table` instead. Only that query bills bytes, and
+`show_billed` (see [`bq_query`](@ref)) controls its log message.
 """
 function bq_read_table(conn::Connection, table::AbstractString;
                        columns = nothing,
@@ -503,8 +502,8 @@ function bq_read_table(conn::Connection, table::AbstractString;
     path = "projects/$(escapeuri(ref.project))/datasets/$(escapeuri(ref.dataset))/tables/$(escapeuri(ref.table))"
     meta = api_json(conn, "GET", path)
     fields = parse_schema(get(meta, "schema", nothing))
-    wanted = String[]      # the columns in the sequence of the caller
-    selected = String[]    # the same columns in the sequence of the table schema
+    wanted = String[]      # the columns in the caller's order
+    selected = String[]    # the same columns in the order of the table schema
     if columns !== nothing
         wanted = String[string(c) for c in columns]
         allunique(wanted) || throw(ArgumentError("`columns` names a column more than one time"))
@@ -512,15 +511,15 @@ function bq_read_table(conn::Connection, table::AbstractString;
         for name in wanted
             haskey(position, name) || throw(ArgumentError("table $ref has no column `$name`"))
         end
-        # Ask for the columns in the sequence of the table schema. tabledata.list
-        # returns the columns in that sequence, not in the sequence of the request.
-        # At the end, the result gets the sequence of `columns`.
+        # Ask for the columns in the order of the table schema. tabledata.list returns them in
+        # that order, whatever the order of the request. The columns go back into the order of
+        # `columns` at the end.
         selected = sort(wanted; by = name -> position[name])
         fields = Field[fields[position[name]] for name in selected]
     end
     kind = uppercase(string(something(get(meta, "type", nothing), "TABLE")))
 
-    # Put the columns in the sequence of `columns`, then make the data frame.
+    # Put the columns in the order of `columns`, then build the data frame.
     function finish(cols, how::Symbol)
         if !isempty(wanted)
             perm = [findfirst(==(name), selected) for name in wanted]
@@ -537,7 +536,7 @@ function bq_read_table(conn::Connection, table::AbstractString;
             compression = compression, concurrency = concurrency, page_size = page_size,
             progress = progress, show_billed = show_billed))
     end
-    # The package cannot download these kinds directly.
+    # These kinds cannot be downloaded directly.
     kind in ("VIEW", "MATERIALIZED_VIEW", "EXTERNAL") && return via_query()
 
     num_rows = parse_count(get(meta, "numRows", 0))
@@ -550,7 +549,7 @@ function bq_read_table(conn::Connection, table::AbstractString;
         finish!(bar)
     end
 
-    # REST: tabledata.list cannot apply a filter. Thus a `where` requires a query.
+    # REST: tabledata.list cannot filter rows, so a `where` needs a query.
     where === nothing || return via_query()
     selected_param = isempty(selected) ? nothing : join(selected, ",")
     bar = Progress(progress, num_rows)

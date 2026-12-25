@@ -17,7 +17,7 @@
     @test [f.name => B.describe(f) for f in st.fields] == ["a" => "INT64", "b" => "ARRAY<STRING>", "c" => "RECORD"]
     @test kind([[(a = 1,)]]) == "ARRAY<RECORD>"
 
-    # General element types: the values give the type.
+    # General element types: the type comes from the values.
     @test kind(Any[1, 2]) == "INT64"
     @test kind(Any[1, 2.5, missing]) == "FLOAT64" && kind(Real[2.5, 1]) == "FLOAT64"
     @test kind(Any["a", missing]) == "STRING"
@@ -29,7 +29,7 @@
     @test_throws ArgumentError field([[[1]]])               # BigQuery has no arrays of arrays.
     @test_throws ArgumentError field([(a = 1, b = missing)])
 
-    # Types from the user.
+    # Types given by the user.
     f = B.field_from_spec("c", "datetime")
     @test f.type == "DATETIME" && !f.repeated && f.kind == B.K_DATETIME
     f = B.field_from_spec("c", " array< date > ")
@@ -53,7 +53,7 @@
     @test_throws ArgumentError B.infer_fields(names, cols, (nope = "STRING",))
     @test_throws ArgumentError B.infer_fields(names, cols, ["a" => "STRING"])
 
-    # The description of a new table uses the type names of the API.
+    # The description of a new table uses the API's type names.
     described = [B.schema_json(B.infer_column("c", col)) for col in ([1], [1.5], [true], [[(a = "x",)]])]
     @test [d["type"] for d in described] == ["INTEGER", "FLOAT", "BOOLEAN", "RECORD"]
     @test [d["mode"] for d in described] == ["NULLABLE", "NULLABLE", "NULLABLE", "REPEATED"]
@@ -92,14 +92,14 @@ end
     @test enc("DATETIME", DateTime(1, 2, 3, 4, 5, 6)) == "\"0001-02-03T04:05:06.000\""
     @test enc("DATE", Date(2024, 1, 31)) == "\"2024-01-31\""
     @test enc("TIME", Time(23, 59, 59, 999, 999, 999)) == "\"23:59:59.999999\"" && enc("TIME", Time(0)) == "\"00:00:00.000000\""
-    @test_throws ArgumentError enc("DATE", DateTime(2024, 1, 31))     # This must not remove the time of day without an error.
+    @test_throws ArgumentError enc("DATE", DateTime(2024, 1, 31))     # This must not drop the time of day silently.
     @test_throws ArgumentError enc("TIMESTAMP", DateTime(10_000))
     @test_throws ArgumentError enc("TIME", 5)
 
     @test enc("NUMERIC", 0.1) == "0.1" && enc("NUMERIC", 12) == "12" && enc("NUMERIC", -99.75) == "-99.75"
     @test enc("NUMERIC", 1.5e6) == "1500000" && enc("NUMERIC", 1.0e-7) == "0.00000010" && enc("NUMERIC", -1.2345e10) == "-12345000000"
     @test enc("NUMERIC", big"0.1") == "0.1" && enc("NUMERIC", 1 // 3) == "0.333333333" && enc("NUMERIC", big"-0.05") == "-0.05"
-    # The values are rounded to the digits that the type keeps: 9 for NUMERIC, 38 for BIGNUMERIC.
+    # Values are rounded to the digits that the type keeps: 9 for NUMERIC, 38 for BIGNUMERIC.
     @test enc("NUMERIC", 0.1 + 0.2) == "0.3" && enc("NUMERIC", 3.0000000000000004e-7) == "0.0000003"
     @test enc("NUMERIC", 2 / 3) == "0.666666667" && enc("NUMERIC", -2 / 3) == "-0.666666667" && enc("NUMERIC", 1.0e-12) == "0"
     @test enc("NUMERIC", 1.0e25) == "1" * "0"^25 && enc("NUMERIC", 123456789.123456789) == "123456789.12345679"
@@ -113,7 +113,7 @@ end
     @test enc("JSON", "{\"a\": [1,\n 2]}") == "{\"a\":[1,2]}" && enc("JSON", Dict("a" => 1)) == "{\"a\":1}"
     @test enc("JSON", "\"text\"") == "\"text\"" && enc("JSON", [1, 2]) == "[1,2]"
     @test_throws ArgumentError enc("JSON", "{not json")
-    # The text of a JSON document does not change, except the whitespace between the tokens.
+    # The text of a JSON document does not change, except for the whitespace between tokens.
     @test enc("JSON", "{\"price\": 0.12345678901234567890, \"id\": 1.50, \"n\": 1e400}") ==
           "{\"price\":0.12345678901234567890,\"id\":1.50,\"n\":1e400}"
     @test enc("JSON", " { \"s\" : \"a b\\t\\\"c\\\\\" ,\r\n \"k\": [ 1 , 2 ] } ") == "{\"s\":\"a b\\t\\\"c\\\\\",\"k\":[1,2]}"
@@ -122,7 +122,7 @@ end
     @test enc("RANGE", "[2024-01-01, 2024-02-01)") == "\"[2024-01-01, 2024-02-01)\""
     @test_throws ArgumentError enc("RANGE", 5)
 
-    # The text goes to BigQuery, and BigQuery parses it.
+    # The text goes to BigQuery as it is, and BigQuery parses it.
     @test enc("INT64", "42") == "\"42\"" && enc("NUMERIC", "123.456789012") == "\"123.456789012\""
     @test enc("TIMESTAMP", "2024-01-01 00:00:00.123456 UTC") == "\"2024-01-01 00:00:00.123456 UTC\""
 
@@ -141,7 +141,7 @@ end
     @test rec(missing) == "null"
     @test_throws ArgumentError rec(5)
 
-    # The names of the STRUCT fields follow the rules for the columns, at all levels.
+    # STRUCT field names follow the same rules as columns, at every level.
     nested = B.WriteField(Dict("name" => "addr", "type" => "RECORD", "fields" => [
         Dict("name" => "city", "type" => "STRING"),
         Dict("name" => "geo", "type" => "RECORD", "fields" => [Dict("name" => "lat", "type" => "FLOAT")]),
@@ -180,13 +180,13 @@ end
     end
     @test occursin("`addr.tags.id`", message(() -> add((tags = [(id = 1, ID = 2)],))))
 
-    # A STRUCT with more fields than the typed search accepts.
+    # A STRUCT with more fields than the typed lookup accepts.
     names40 = [Symbol("f", i) for i in 1:40]
     wide = B.infer_column("w", [NamedTuple{Tuple(names40)}(Tuple(1:40))])
     @test sprint(io -> B.write_value(io, wide, NamedTuple{Tuple(reverse(names40))}(Tuple(40:-1:1)))) ==
           "{" * join(("\"f$i\":$i" for i in 1:40), ",") * "}"
 
-    # The element type of a column shows the names before the package encodes a value.
+    # The element type of a column shows the names before any value is encoded.
     types_message(col) = message(() -> B.check_field_names(nested, eltype(col)))
     for (v, text) in unknown[1:2]
         @test occursin(text, types_message([v]))
@@ -199,7 +199,7 @@ end
         @test types_message(col) == ""
     end
     @test B.check_field_names(B.WriteField("j", "JSON", false), typeof((zip = 1,))) === nothing
-    # The path is also correct for a field from a Julia type.
+    # The path is also right for a field that comes from a Julia type.
     @test B.infer_column("a", [(b = [(c = (d = 1,),)],)]).fields[1].fields[1].fields[1].path == "a.b.c.d"
 
     # Rows: the typed encoders (a tuple) and the encoders for wide tables (a vector) write the same text.
@@ -219,10 +219,10 @@ end
     data = Vector{UInt8}(join(("{\"id\":$i,\"name\":\"row $i\"}\n" for i in 1:50_000)))
     packed = B.gzip_bytes(data)
     @test is_gzip(packed) && length(packed) < length(data) ÷ 3
-    @test gunzip(packed) == data                 # a different implementation reads it
+    @test gunzip(packed) == data                 # a different implementation can read it
     @test gunzip(B.gzip_bytes(UInt8[])) == UInt8[]
 
-    # If the package writes the data in parts, as an upload does, the result is also one stream.
+    # Data written in parts, as an upload does it, is still one stream.
     gz = B.GzipWriter()
     out = IOBuffer()
     for a in 1:100_000:length(data)
@@ -230,7 +230,7 @@ end
     end
     B.deflate!(out, gz, UInt8[]; finish = true)
     close(gz)
-    close(gz)                                    # a second close causes no problem
+    close(gz)                                    # closing twice is harmless
     @test gunzip(take!(out)) == data
     @test_throws ErrorException B.deflate!(out, gz, data)
 
@@ -258,7 +258,7 @@ end
             log = requests(server)
             check_table(read_back("ds.up"), small)
 
-            @test length(log) == 3           # find the table, open the upload, send the rows
+            @test length(log) == 3           # look up the table, open the upload, send the rows
             @test log[1].method == "GET" && log[1].path == "/bigquery/v2/projects/proj/datasets/ds/tables/up"
             @test log[2].method == "POST" && log[2].path == "/upload/bigquery/v2/projects/proj/jobs"
             @test log[2].params["uploadType"] == "resumable"
@@ -276,7 +276,7 @@ end
             @test [(f["name"], f["type"]) for f in sent[end]["fields"]] == [("a", "INTEGER"), ("b", "STRING")]
             @test log[3].method == "PUT" && log[3].params["upload_id"] == "upload_1" && log[3].auth == "Bearer t"
             @test log[3].range == "bytes 0-$(ncodeunits(log[3].body) - 1)/$(ncodeunits(log[3].body))"
-            @test is_gzip(log[3].body)                       # compressed, if the caller does not ask for a different behaviour
+            @test is_gzip(log[3].body)                       # compressed by default
             text = String(gunzip(log[3].body))
             @test count(==('\n'), text) == 50 && endswith(text, "}\n")
             @test ncodeunits(log[3].body) < ncodeunits(text) ÷ 2
@@ -309,7 +309,7 @@ end
             @test err isa BigQueryError && err.reason == "duplicate" && occursin("if_exists = :append", err.message)
             @test isempty(upload_requests())
 
-            # Append: the schema of the table (DATETIME, NUMERIC) controls how the package writes the values.
+            # Append: the table's schema (DATETIME, NUMERIC) decides how the values are written.
             more = truth_table(80)
             res = bq_write_table(con, "ds.target", more; if_exists = :append, progress = false)
             @test res.rows == 80
@@ -319,7 +319,7 @@ end
             check_table(df[1:50, :], small)
             check_table(df[51:130, :], more)
 
-            # The package matches the columns by name, in all sequences and letter cases. The other columns stay NULL.
+            # Columns are matched by name, in any order and any letter case. The other columns stay NULL.
             reset_log!(server)
             bq_write_table(con, "ds.target", (NAME = ["only"], id = [999]); if_exists = :append)
             @test String(gunzip(last(requests(server)).body)) == "{\"name\":\"only\",\"id\":999}\n"
@@ -336,7 +336,7 @@ end
             @test err isa ArgumentError && occursin("`nope`, `Nada`", err.msg) && occursin("proj.ds.target", err.msg)
             @test isempty(upload_requests())
 
-            # Two columns of the data that match one table column: one value would be lost.
+            # Two data columns that match one table column: one value would be lost.
             for data in (DataFrame(id = [1], x = [0.5], ID = [2]), DataFrame(Id = [1], ID = [2]))
                 same = join(("`$n`" for n in names(data) if lowercase(n) == "id"), ", ")
                 reset_log!(server)
@@ -350,7 +350,7 @@ end
                 @test isempty(upload_requests())
             end
 
-            # A value that the column cannot accept: BigQuery loads nothing, and the error shows which row and why.
+            # A value that does not fit the column: nothing is loaded, and the error says which row and why.
             err = try
                 bq_write_table(con, "ds.target", (id = ["12", "abc"],); if_exists = :append)
             catch e
@@ -362,7 +362,7 @@ end
             @test nrow(read_back("ds.target")) == 131
             @test_throws ArgumentError bq_write_table(con, "ds.target", (flag = [1, 0],); if_exists = :append)
 
-            # A replace does not examine the current table.
+            # A replace does not look at the current table.
             reset_log!(server)
             res = bq_write_table(con, "ds.target", (a = [1, 2, 3], b = ["x", missing, "z"]); if_exists = :replace)
             @test res.rows == 3 && !any(r -> r.method == "GET", requests(server))
@@ -409,7 +409,7 @@ end
                     (items = [[(id = 1, qty = 2)]],) => "`items.qty`; it has id",
                     (items = [[(id = 1, ID = 2)]],) => "matches the STRUCT field `items.id`")
                 @test occursin(text, failure(data))
-                @test isempty(upload_requests())            # The type of the column shows the error.
+                @test isempty(upload_requests())            # the column's type already shows the error
             end
             for (data, text) in (
                     (addr = [Dict("zip_code" => "LV-1010")],) => "`addr.zip_code`; it has city, zip, geo",
@@ -421,7 +421,7 @@ end
             end
             @test nrow(read_back("ds.nested")) == 3
 
-            # An incorrect row after the first chunks of the upload: no load job starts.
+            # A bad row after the first chunks of the upload: no load job starts.
             B.UPLOAD_CHUNK_BYTES[] = 256 * 1024
             late = Any[Dict("city" => "x"^100) for _ in 1:20_000]
             late[9_998] = Dict("town" => "Riga")
@@ -430,7 +430,7 @@ end
             @test any(r -> r.method == "PUT", upload_requests()) && last_upload()[:done] === nothing
             @test nrow(read_back("ds.nested")) == 3
 
-            # A new table, with the fields from the user.
+            # A new table, with field definitions from the user.
             spec = (addr = Dict("type" => "RECORD", "fields" => [Dict("name" => "city", "type" => "STRING")]),)
             reset_log!(server)
             bq_write_table(con, "ds.nested2", (addr = [(City = "Riga",)],); types = spec)
@@ -442,7 +442,7 @@ end
         end
 
         @testset "a dataset that does not exist" begin
-            # The upload stops before it sends rows, because the load job can only fail.
+            # The upload stops before it sends any rows, because the load job can only fail.
             push!(server.missing_datasets, "no_such_ds")
             reset_log!(server)
             err = try
@@ -470,7 +470,7 @@ end
             @test puts[end].range == "bytes $(starts[end])-$(sum(sizes) - 1)/$(sum(sizes))"
             check_table(read_back("ds.big"), large)
 
-            # The server keeps only a part of the bytes of each request.
+            # The server keeps only part of the bytes in each request.
             server.upload_accept_bytes = 256 * 1024
             reset_log!(server)
             bq_write_table(con, "ds.big", large; if_exists = :replace, progress = false, compress = false)
@@ -478,19 +478,19 @@ end
             @test count(r -> r.method == "PUT", requests(server)) >= 2 * (length(puts) - 1)
             check_table(read_back("ds.big"), large)
 
-            # Requests fail before the server keeps bytes ...
+            # Requests fail before the server keeps any bytes.
             server.fail_upload_requests = 2
             bq_write_table(con, "ds.big", large; if_exists = :replace, progress = false, compress = false)
             @test server.fail_upload_requests == 0
             check_table(read_back("ds.big"), large)
 
-            # ... or after: the bytes arrived, but the response did not. The package must not send bytes two times.
+            # Requests fail after the bytes arrive, and only the response is lost. The package must not send the bytes twice.
             server.lose_upload_responses = 2
             bq_write_table(con, "ds.big", large; if_exists = :replace, progress = false, compress = false)
             @test server.lose_upload_responses == 0
             check_table(read_back("ds.big"), large)
 
-            # With compression, the same table uses fewer chunks. The chunk limits can be at all positions in the gzip stream.
+            # With compression, the same table takes fewer chunks. A chunk can end anywhere in the gzip stream.
             B.UPLOAD_CHUNK_BYTES[] = 256 * 1024
             reset_log!(server)
             bq_write_table(con, "ds.big", large; if_exists = :replace, progress = false)
@@ -507,7 +507,7 @@ end
             @test server.lose_upload_responses == 0 && last_upload()[:gzip]
             check_table(read_back("ds.big"), large)
 
-            # Do the same test for the request that completes the upload and starts the job.
+            # The same test for the request that completes the upload and starts the job.
             B.UPLOAD_CHUNK_BYTES[] = chunk_bytes
             server.lose_upload_responses = 1
             res = bq_write_table(con, "ds.once", small; progress = false)
@@ -531,24 +531,23 @@ end
             res = bq_write_table(con, "ds.none", (a = Int[], b = String[]))
             @test res.rows == 0
             put = last(requests(server))
-            @test put.method == "PUT" && put.range == "bytes */0" && isempty(put.body)      # also no gzip header
+            @test put.method == "PUT" && put.range == "bytes */0" && isempty(put.body)      # and no gzip header either
             df = read_back("ds.none")
             @test size(df) == (0, 2) && eltype(df.a) == Int64 && eltype(df.b) == String
         end
 
         @testset "tables too large to upload compressed" begin
-            # BigQuery accepts a gzip file of 4 GB maximum. For this test, the limit is much lower.
+            # BigQuery accepts gzip files of up to 4 GB. This test uses a much lower limit.
             B.GZIP_LIMIT_BYTES[] = server.max_gzip_bytes = 1_000
             reset_log!(server)
             res = @test_logs min_level = Base.CoreLogging.Warn bq_write_table(con, "ds.limit", small; progress = false)
             @test res.rows == 50 && !last_upload()[:gzip]
-            @test count(r -> r.method == "POST", upload_requests()) == 1     # The sample gives this result before the upload.
+            @test count(r -> r.method == "POST", upload_requests()) == 1     # The sample shows this before the upload.
             check_table(read_back("ds.limit"), small)
 
-            # The sample can give an incorrect estimate. Here, each row in the sample becomes
-            # almost nothing after compression, and the other rows become only a little smaller.
-            # The package starts the upload again without compression. This occurs during
-            # the upload (the larger table) or at the end.
+            # The sample can be misleading. Here, the sampled rows compress to almost nothing, but
+            # the other rows compress only a little. The package restarts the upload without
+            # compression, either partway through the upload (the larger table) or at the end.
             for (n, limit) in ((3_000, 100_000), (40_000, 1_000_000))
                 sampled = Set(B.sample_rows(n))
                 text = [i in sampled ? "a"^200 : String(rand(UInt8('a'):UInt8('z'), 200)) for i in 1:n]
@@ -578,7 +577,7 @@ end
             polls = filter(r -> r.method == "GET" && occursin("/jobs/", r.path), requests(server))
             @test length(polls) == 3                 # two "running" responses, then the result
             @test all(r -> r.path == "/bigquery/v2/projects/proj/jobs/$(res.job_id)", polls)
-            @test all(r -> r.params["location"] == "US", polls)      # each poll sends the location of the job
+            @test all(r -> r.params["location"] == "US", polls)      # each poll sends the job's location
         end
 
         @testset "request options and other tables" begin
@@ -601,7 +600,7 @@ end
             df = read_back("ds.wide")
             @test size(df) == (2, 40) && df.c1 == [1, -1] && df.c40 == [40, -40]
 
-            # Columns that do not have a concrete element type.
+            # Columns without a concrete element type.
             loose = DataFrame(n = Any[1, 2.5, missing], s = Any["a", missing, "c"], v = Any[[1], Any[], [2, 3]])
             bq_write_table(con, "ds.loose", loose)
             df = read_back("ds.loose")

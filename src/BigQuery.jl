@@ -1,9 +1,9 @@
 """
     BigQuery
 
-Use this module to query Google BigQuery from Julia. A query gives a `DataFrame`.
-You can also upload a table to BigQuery. The module is written only in Julia. It
-does not use an external tool or a runtime of a different language.
+Query Google BigQuery from Julia and get the result as a `DataFrame`, or upload a
+table to BigQuery. The package is written entirely in Julia. It needs no external
+tools and no other language runtime.
 
 ```julia
 using BigQuery
@@ -13,10 +13,10 @@ df  = bq_query(con, "SELECT * FROM `my-project.my_dataset.my_table`")
 bq_write_table(con, "my_dataset.my_copy", df)
 ```
 
-The Storage Read API (Arrow through gRPC) downloads large results. If that API is
-not available, the module downloads the results as REST pages, in parallel. An
-upload is a load job. The module sends the rows to the load job through a
-resumable upload, with gzip compression.
+Large results are downloaded through the Storage Read API (Arrow over gRPC). If that
+API is not available, the package downloads REST pages in parallel instead. Uploads
+are load jobs. The rows go to the load job through a resumable upload, compressed
+with gzip.
 """
 module BigQuery
 

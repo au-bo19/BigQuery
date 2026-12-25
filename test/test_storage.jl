@@ -1,5 +1,5 @@
-# End-to-end tests of the Storage Read API procedure (gRPC over real HTTP/2, Arrow
-# payloads) against a scripted server in Julia (grpcmock.jl).
+# End-to-end tests of the Storage Read API path (gRPC over real HTTP/2, Arrow payloads)
+# against a scripted server in Julia (grpcmock.jl).
 
 frames(messages) = reduce(vcat, [B.grpc_frame(m) for m in messages]; init = UInt8[])
 
@@ -35,7 +35,7 @@ end
         con = bq_connect("billing-proj"; token = "tok", endpoint = MockBQ.url(rest),
                          storage_endpoint = "http://127.0.0.1:$port", max_retries = 3, show_billed = false)
 
-        # Three streams. Each stream sends a number of record batches.
+        # Three streams, each with several record batches.
         prefix = "projects/billing-proj/locations/us/sessions/S1/streams/"
         layout = Dict("a" => [1:4_000, 4_001:9_000, 9_001:10_000],
                       "b" => [10_001:12_000, 12_001:19_000, 19_001:20_000, 20_001:22_000],
@@ -45,7 +45,7 @@ end
             schema, batches = arrow_messages(arrow, ranges; compress = :zstd)
             responses = [encode_read_rows_response(b, length(r)) for (b, r) in zip(batches, ranges)]
             write(joinpath(dir, "$stream.bin"), frames(responses))
-            # Parts for the tests of streams that stop too early.
+            # Pieces for the tests of streams that break early.
             write(joinpath(dir, "$stream.head.bin"), frames(responses[1:1]))
             write(joinpath(dir, "$stream.tail.bin"), frames(responses[2:end]))
             cut = frames(responses[1:min(2, end)])
@@ -93,7 +93,7 @@ end
             create = only(filter(r -> r["method"] == "CreateReadSession", logged_requests(grpc)))
             @test varint_field(create["message"], 3) == 1
 
-            # An ORDER BY in a window function does not set the row sequence of the result.
+            # An ORDER BY in a window function does not set the row order of the result.
             write_plan(grpc, healthy)
             check_table(bq_query(con, "SELECT big, ROW_NUMBER() OVER (ORDER BY id) AS r"; progress = false), truth)
             create = only(filter(r -> r["method"] == "CreateReadSession", logged_requests(grpc)))
@@ -118,7 +118,7 @@ end
 
         @testset "a dropped stream resumes where it stopped" begin
             plan = copy(healthy)
-            # The first attempt sends one batch and then fails. The next attempt must ask only for the remaining rows.
+            # The first attempt sends one batch and then fails. The retry must ask only for the remaining rows.
             plan["ReadRows:" * prefix * "b"] = [step("b.head.bin"; status = 14, message = "connection reset"), step("b.tail.bin")]
             # The first attempt ends in the middle of a message, without an error status.
             plan["ReadRows:" * prefix * "a"] = [step("a.cut.bin"), step("a.tail.bin")]
@@ -143,7 +143,7 @@ end
             @test err isa B.GrpcError && err.code == 3 && err.message == "request failed: bad stream"
             @test occursin("INVALID_ARGUMENT", sprint(showerror, err))
 
-            # If the server is not available for a long time, the client stops after max_retries.
+            # If the server stays unavailable, the client gives up after max_retries.
             plan["ReadRows:" * prefix * "b"] = [step(nothing; status = 14, message = "down")]
             write_plan(grpc, plan)
             quick = bq_connect("billing-proj"; token = "tok", endpoint = MockBQ.url(rest),
@@ -152,7 +152,7 @@ end
             @test count(r -> r["method"] == "ReadRows" && endswith(r["routing"], B.escapeuri(prefix * "b")),
                         logged_requests(grpc)) == 2
 
-            # If rows are missing, the client always gives an error.
+            # If rows are missing, the client always reports an error.
             write_plan(grpc, merge(healthy, Dict("CreateReadSession" => [step("session_ab.bin")])))
             err = try
                 bq_query(con, "SELECT big"; progress = false, method = :arrow)
@@ -160,7 +160,7 @@ end
                 e
             end
             @test err isa BigQueryError && occursin("22000 rows", err.message)
-            # ... and in the :auto mode, the client gets the complete result through REST.
+            # In :auto mode, the client then gets the complete result through REST.
             res = @test_logs (:warn, r"returned 22000 rows") B.run_query(con, "SELECT big"; progress = false)
             @test res.method == :rest
             check_table(DataFrame(res), truth)
@@ -181,7 +181,7 @@ end
             write_plan(grpc, healthy)
             path = joinpath(dir, "stderr.txt")
             bar = B.Progress(true, 30_000; tick = false)
-            bar.started -= 5                       # the download started 5 seconds before
+            bar.started -= 5                       # pretend that the download started 5 seconds ago
             open(path, "w") do io
                 redirect_stderr(io) do
                     B.advance!(bar, 12_345)
@@ -199,12 +199,12 @@ end
             @test quiet.done[] == 10 && !quiet.printed && quiet.timer === nothing
             @test B.byte_counter(quiet) === nothing
 
-            # While the query runs, the line shows the time.
+            # While the query runs, the line shows the elapsed time.
             running = B.Progress(true, -1; tick = false)
             running.started -= 7
             @test startswith(B.status_line(running, time()), "BigQuery: running query (7s)")
 
-            # The timer draws the line without new rows: the line appears on time.
+            # The timer draws the line without new rows, so the line appears on time.
             open(path, "w") do io
                 redirect_stderr(io) do
                     ticking = B.Progress(true, 1_000_000)
@@ -215,7 +215,7 @@ end
             text = read(path, String)
             @test count("BigQuery: 0 / 1.0M rows", text) >= 2 && endswith(text, "\r")
 
-            # Bytes in flight count as rows, with the rows per byte of the complete pages.
+            # Bytes in flight count as rows, at the rows-per-byte rate of the complete pages.
             est = B.Progress(true, 10_000; tick = false)
             first_page = B.byte_counter(est; inflight = false)
             first_page(0, 1_000, 0, 0)
@@ -226,7 +226,7 @@ end
             page(0, 2_000, 0, 0)
             page(0, 5_000, 0, 0)
             @test page.received == 5_000 && B.shown_count(est) == 500
-            B.settle!(est, page, 400)              # fewer rows than the estimate: the line does not go back
+            B.settle!(est, page, 400)              # fewer rows than estimated: the line does not go back
             @test est.done[] == 400 && est.inflight[] == 0 && B.shown_count(est) == 500
             retry = B.byte_counter(est)
             retry(0, 3_000, 0, 0)
@@ -260,12 +260,12 @@ end
             @test res.method == :rest
             check_table(DataFrame(res), truth)
             @test fresh.storage_ok == false
-            # The connection does not try the Storage API again, and it shows no more warnings.
+            # The connection does not try the Storage API again, and shows no more warnings.
             clear_requests(grpc)
             res = @test_logs B.run_query(fresh, "SELECT big"; progress = false)
             @test res.method == :rest && isempty(logged_requests(grpc))
 
-            # A denial for one table: the next query tries the Storage API again.
+            # A denial for one table: the next query still tries the Storage API.
             plan["CreateReadSession"] = [step(nothing; status = 7,
                 message = "Access Denied: Table p:ds.secret: Permission bigquery.tables.getData denied")]
             write_plan(grpc, plan)
@@ -288,7 +288,7 @@ end
             end
             @test !B.storage_unavailable(ErrorException("bigquery.readsessions.create"))
 
-            # The client cannot connect to the storage endpoint.
+            # The client cannot reach the storage endpoint.
             offline = bq_connect("billing-proj"; token = "tok", endpoint = MockBQ.url(rest),
                                  storage_endpoint = "http://127.0.0.1:9", max_retries = 0, show_billed = false)
             res = @test_logs (:warn, r"falling back") B.run_query(offline, "SELECT big"; progress = false)
@@ -303,8 +303,8 @@ end
             @test create["message"] == B.encode_create_read_session("projects/billing-proj",
                 "projects/billing-proj/datasets/ds/tables/big"; max_streams = 8, compression = :zstd)
 
-            # The client sends the column selection (in the sequence of the schema) and the row
-            # filter to the server. If no row agrees with the filter, the session has no streams.
+            # The client sends the column selection (in schema order) and the row filter to the
+            # server. If no row matches the filter, the session has no streams.
             write_plan(grpc, merge(healthy, Dict("CreateReadSession" => [step("session_empty.bin")])))
             df = bq_read_table(con, "billing-proj.ds.big"; columns = ["name", "id"], where = "id < 0", progress = false)
             @test nrow(df) == 0 && names(df) == ["name", "id"] && eltype(df.id) == Int64
@@ -313,7 +313,7 @@ end
                 "projects/billing-proj/datasets/ds/tables/big"; max_streams = 8, compression = :zstd,
                 selected_fields = ["id", "name"], row_restriction = "id < 0")
 
-            # A column selection in a sequence that is different from the schema sequence.
+            # A column selection in a different order from the schema.
             write_plan(grpc, healthy)
             df = bq_read_table(con, "ds.big"; columns = ["name", "id"], progress = false)
             @test names(df) == ["name", "id"] && isequal(df.name, truth.name) && df.id == truth.id

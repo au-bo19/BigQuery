@@ -1,9 +1,8 @@
-# The protobuf messages that the Storage Read API uses. The functions in this file
-# encode and decode them directly. The field numbers are from
-# google/cloud/bigquery/storage/v1 (storage.proto, stream.proto, arrow.proto) in
-# github.com/googleapis/googleapis.
+# The protobuf messages that the Storage Read API uses, encoded and decoded by hand.
+# The field numbers come from google/cloud/bigquery/storage/v1 (storage.proto,
+# stream.proto, arrow.proto) in github.com/googleapis/googleapis.
 #
-# Thus the package does not use a protobuf code generator or a gRPC library. The
+# This way, the package needs no protobuf code generator and no gRPC library. The
 # wire format of these messages is small and stable.
 
 function pb_varint(io::IO, x::UInt64)
@@ -50,9 +49,9 @@ function pb_read_varint(buf::AbstractVector{UInt8}, pos::Int, hi::Int)
 end
 
 """
-Call `f(field, wiretype, value, range)` for each field in `buf[lo:hi]`. For a
-varint, `value` contains the value. For length-delimited and fixed-width fields,
-`range` is the byte range of the payload.
+Call `f(field, wiretype, value, range)` for each field in `buf[lo:hi]`. For a varint,
+`value` is the value. For length-delimited and fixed-width fields, `range` is the byte
+range of the payload.
 """
 function pb_foreach(f, buf::AbstractVector{UInt8}, lo::Int, hi::Int)
     pos = lo

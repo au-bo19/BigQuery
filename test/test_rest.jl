@@ -39,8 +39,8 @@
             @test length(pages) >= 1
             @test all(r -> get(r.params, "formatOptions.useInt64Timestamp", "") == "true", pages)
 
-            # The server sends pages much smaller than requested (BigQuery does this at 10 MB).
-            # Each row must arrive one time, in the correct sequence.
+            # The server sends much smaller pages than requested (BigQuery does this at 10 MB).
+            # Every row must arrive exactly once and in order.
             server.max_page_rows = 1_234
             for concurrency in (1, 8)
                 df = bq_query(con, "SELECT large"; method = :rest, progress = false,
@@ -53,7 +53,7 @@
             check_table(df, large)
             server.max_page_rows = typemax(Int)
 
-            # With a progress line: the same rows, and no part of the line stays on the screen.
+            # With a progress line: the same rows, and nothing of the line is left on the screen.
             path = tempname()
             open(path, "w") do io
                 redirect_stderr(io) do
@@ -89,27 +89,27 @@
             check_table(bq_query(con, "SELECT slow"), small)
             polls = filter(r -> r.method == "GET" && occursin("/queries/job_", r.path), requests(server))
             @test length(polls) == 4          # three "not complete" responses, then the result
-            @test all(r -> r.params["location"] == "US", polls)      # each poll sends the location of the job
+            @test all(r -> r.params["location"] == "US", polls)      # each poll sends the job's location
         end
 
         @testset "bytes billed" begin
-            # A fast query: jobs.query reports the bytes billed, and no other request is necessary.
+            # A fast query: jobs.query reports the bytes billed, so no other request is needed.
             reset_log!(server)
             res = DBInterface.execute(con, "SELECT small")
             @test res.bytes_billed == 10_485_760 && length(requests(server)) == 1
             @test occursin("billed 10.5 MB", sprint(show, res))
-            # A slow query: the poll does not report them. One jobs.get gets them.
+            # A slow query: the poll does not report the bytes billed. One jobs.get call fetches them.
             reset_log!(server)
             res = DBInterface.execute(con, "SELECT slow")
             @test res.bytes_billed == 10_485_760
             @test count(r -> occursin("/jobs/job_", r.path), requests(server)) == 1
-            # A large result reads jobs.get for the destination table anyway: one request for both.
+            # A large result calls jobs.get for the destination table anyway. That one request also gives the bytes billed.
             reset_log!(server)
             @test B.run_query(con, "SELECT large"; method = :rest, progress = false).bytes_billed == 10_485_760
             @test count(r -> occursin("/jobs/job_", r.path), requests(server)) == 1
 
-            # The log message is on by default, also in a non-interactive session (such as
-            # this test run, or `julia script.jl`) and without a progress line.
+            # The log message is on by default, even in a non-interactive session (such as this
+            # test run, or `julia script.jl`) and without a progress line.
             chatty = bq_connect("proj"; token = "t", endpoint = base)
             @test chatty.show_billed && !isinteractive()
             @test_logs (:info, "Billed: 10.5 MB") bq_query(chatty, "SELECT small")
@@ -117,12 +117,12 @@
             @test_logs (:info, "Billed: 10.5 MB") DBInterface.execute(chatty, "SELECT small")
             add_query!(server, "SELECT * FROM `proj.ds.small` WHERE id > 0"; table = "ds.small")
             @test_logs (:info, "Billed: 10.5 MB") bq_read_table(chatty, "ds.small"; where = "id > 0", method = :rest)
-            @test_logs bq_read_table(chatty, "ds.small"; method = :rest)     # no query, nothing billed
-            # A query can override the setting of its connection...
+            @test_logs bq_read_table(chatty, "ds.small"; method = :rest)     # no query, so nothing is billed
+            # A query can override the setting of its connection.
             @test_logs bq_query(chatty, "SELECT small"; show_billed = false)
             @test_logs bq_query(con, "SELECT small")
             @test_logs (:info, "Billed: 10.5 MB") bq_query(con, "SELECT small"; show_billed = true)
-            # ... and the setting of a connection can change.
+            # The setting of a connection can also change later.
             chatty.show_billed = false
             @test_logs bq_query(chatty, "SELECT small")
 
@@ -178,10 +178,10 @@
             res = B.run_query(con, "SELECT no token"; method = :rest, progress = false)
             @test res.method == :rest
             check_table(DataFrame(res), large)
-            # The same, and the first page has no rows.
+            # The same, but the first page has no rows.
             add_query!(server, "SELECT no rows"; table = "ds.large", no_token = true, no_rows = true)
             check_table(bq_query(con, "SELECT no rows"; method = :rest, progress = false), large)
-            # A script has no destination table. Thus the client cannot get the other rows.
+            # A script has no destination table, so the client cannot get the other rows.
             add_query!(server, "BEGIN no token; END"; table = "ds.large", no_token = true, script = true)
             err = try
                 bq_query(con, "BEGIN no token; END"; progress = false)
@@ -189,7 +189,7 @@
                 e
             end
             @test err isa BigQueryError && occursin("downloaded 10000 rows but the query produced 25000", err.message)
-            # A DML statement has no result rows, also if the response has a schema and a row count.
+            # A DML statement has no result rows, even if the response has a schema and a row count.
             add_query!(server, "INSERT ds.large"; table = "ds.large", dml = 3,
                        response = Dict("schema" => SCHEMA, "totalRows" => "3"))
             res = B.run_query(con, "INSERT ds.large"; method = :rest, progress = false)
@@ -200,7 +200,7 @@
             check_table(bq_read_table(con, "ds.gap"; method = :rest, progress = false), small)
             add_table!(server, "ds.gap", SCHEMA, rest_rows(small); empty_pages = 1_000)
             @test_throws BigQueryError bq_read_table(con, "ds.gap"; method = :rest, progress = false)
-            # `numRows` in the metadata can be different from the number of rows. This is not an error.
+            # `numRows` in the metadata can differ from the real number of rows. This is not an error.
             for num_rows in (0, 20, 80), no_total in (false, true)
                 add_table!(server, "ds.stale", SCHEMA, rest_rows(small); num_rows = num_rows, no_total = no_total)
                 check_table(bq_read_table(con, "ds.stale"; method = :rest, progress = false), small)
@@ -345,11 +345,11 @@
             server.max_page_rows = typemax(Int)
             @test names(df) == ["name", "id"]
             @test isequal(df.name, large.name) && df.id == large.id
-            # The request names the columns in the sequence of the table schema. Then the
-            # sequence of the response is clear (BigQuery uses the schema sequence).
+            # The request names the columns in the order of the table schema. This makes the order of
+            # the response clear (BigQuery uses the schema order).
             pages = filter(r -> endswith(r.path, "/data"), requests(server))
             @test !isempty(pages) && all(r -> r.params["selectedFields"] == "id,name", pages)
-            # Two columns of the same type, in the opposite sequence: the values must not change places.
+            # Two columns of the same type, in reverse order: the values must not get swapped.
             df = bq_read_table(con, "ds.large"; method = :rest, progress = false, columns = ["d", "x", "id"])
             @test names(df) == ["d", "x", "id"] && df.d == large.d && isequal(df.x, large.x) && df.id == large.id
             pair_schema = Dict("fields" => Any[Dict("name" => "first", "type" => "STRING"),
@@ -368,7 +368,7 @@
             end
             @test err isa BigQueryError && err.status == 404 && err.reason == "notFound"
 
-            # tabledata.list cannot apply a filter, and views have no stored rows. Thus both use a query.
+            # tabledata.list cannot filter rows, and views have no stored rows, so both use a query.
             add_query!(server, "SELECT `id`, `x` FROM `proj.ds.large` WHERE id <= 50"; table = "ds.small")
             reset_log!(server)
             df = bq_read_table(con, "ds.large"; method = :rest, columns = ["id", "x"], where = "id <= 50")

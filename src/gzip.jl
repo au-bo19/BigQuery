@@ -1,5 +1,5 @@
-# Gzip compression for uploads, with the zlib library that Julia includes. This file
-# has only the functions that an upload uses: one stream that the package writes in parts.
+# Gzip compression for uploads, with the zlib library that ships with Julia. This file
+# has only what an upload needs: one stream, written in parts.
 
 const Z_NO_FLUSH = Cint(0)
 const Z_FINISH = Cint(4)
@@ -8,12 +8,12 @@ const Z_STREAM_END = Cint(1)
 const Z_BUF_ERROR = Cint(-5)
 const Z_DEFLATED = Cint(8)
 
-# Fast compression, not the smallest output. At this level, the compression is faster
-# than most connections. The higher levels make JSON rows only a little smaller.
+# Fast compression, not the smallest output. At this level, compression is faster than
+# most connections. Higher levels make JSON rows only slightly smaller.
 const GZIP_LEVEL = Cint(1)
 
-# The `z_stream` of zlib. zlib keeps a pointer to it, thus it must not move in memory.
-# A mutable struct does not move, because the Julia garbage collector does not move objects.
+# zlib's `z_stream`. zlib keeps a pointer to it, so it must not move in memory. A mutable
+# struct is safe, because the Julia garbage collector does not move objects.
 mutable struct ZStream
     next_in::Ptr{UInt8}
     avail_in::Cuint
@@ -56,8 +56,8 @@ function Base.close(gz::GzipWriter)
 end
 
 """
-Compress `input` and add the zlib output to `out`. zlib keeps some bytes until it
-gets more input. `finish = true` ends the stream and writes all the remaining bytes.
+Compress `input` and append the output to `out`. zlib holds back some bytes until it
+gets more input. `finish = true` ends the stream and writes everything that is left.
 """
 function deflate!(out::IO, gz::GzipWriter, input::Vector{UInt8}; finish::Bool = false)
     gz.isopen || error("this gzip stream has been closed")
@@ -78,7 +78,7 @@ function deflate!(out::IO, gz::GzipWriter, input::Vector{UInt8}; finish::Bool = 
                 code == Z_STREAM_END && break
                 produced == 0 && error("zlib stopped before the end of the stream")
             elseif z.avail_out != 0
-                break       # Space remains in the buffer, thus zlib has no more output now.
+                break       # The buffer still has space, so zlib has no more output for now.
             end
         end
     end

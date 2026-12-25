@@ -1,5 +1,5 @@
-# A small in-process copy of the BigQuery REST API (and of the Google OAuth token
-# endpoint). It has sufficient functions to test BigQuery.jl without a Google account.
+# A small in-process imitation of the BigQuery REST API (and the Google OAuth token
+# endpoint). It does enough to test BigQuery.jl without a Google account.
 
 module MockBQ
 
@@ -21,18 +21,18 @@ mutable struct Server
     lock::ReentrantLock
     tables::Dict{String,Table}          # "dataset.table"
     queries::Dict{String,Any}           # sql => behaviour
-    jobs::Dict{String,Any}              # job id => (table key, polls that remain, ...)
+    jobs::Dict{String,Any}              # job id => (table key, polls left, ...)
     log::Vector{Any}
-    max_page_rows::Int                  # the server limit for the rows in one response
-    fail_data_requests::Int             # send a 503 for this number of data requests
-    reject_tokens::Set{String}          # send a 401 for these tokens
+    max_page_rows::Int                  # the server's limit on rows per response
+    fail_data_requests::Int             # answer this many data requests with a 503
+    reject_tokens::Set{String}          # answer these tokens with a 401
     tokens_issued::Int
     job_counter::Int
-    uploads::Dict{String,Any}           # upload id => the job and the bytes that the server has
-    upload_accept_bytes::Int            # keep this number of bytes of each upload request, maximum
-    fail_upload_requests::Int           # send a 503 for this number of upload requests, and keep nothing
-    lose_upload_responses::Int          # keep the bytes of this number of upload requests, then send a 503
-    load_polls::Int                     # show a load job as RUNNING this number of times
+    uploads::Dict{String,Any}           # upload id => the job and the bytes received so far
+    upload_accept_bytes::Int            # keep at most this many bytes of each upload request
+    fail_upload_requests::Int           # answer this many upload requests with a 503 and keep nothing
+    lose_upload_responses::Int          # keep the bytes of this many upload requests, but answer with a 503
+    load_polls::Int                     # report a load job as RUNNING this many times
     max_gzip_bytes::Int                 # a load job fails on a gzip file larger than this (4 GB in BigQuery)
     missing_datasets::Set{String}       # datasets that do not exist
 end
@@ -48,9 +48,9 @@ function error_response(status, reason, message)
 end
 
 """
-Add a table. The keys of `behaviour`: `num_rows` (the `numRows` of the metadata),
-`empty_pages` (send no rows for this number of data requests), `no_total` (data
-responses have no `totalRows`).
+Add a table. The keys of `behaviour`: `num_rows` (the `numRows` in the metadata),
+`empty_pages` (send no rows for this many data requests), `no_total` (leave
+`totalRows` out of data responses).
 """
 function add_table!(s::Server, key::String, schema, rows::Vector{String}; kind = "TABLE", behaviour...)
     lock(s.lock) do
@@ -59,12 +59,12 @@ function add_table!(s::Server, key::String, schema, rows::Vector{String}; kind =
 end
 
 """
-Set the behaviour of a SQL text. The keys of `behaviour`: `table` (the key of the
-result table), `error` (`(reason, message)`), `polls` (send "not complete" this
-number of times), `script` (no destination table), `dml` (the affected rows),
-`response` (more keys for the response of a DML statement),
-`anonymous` (send an error for the destination table of the job), `no_token` (send no
-page token), `no_rows` (send no rows with the response to the query).
+Set how the server answers a SQL text. The keys of `behaviour`: `table` (the key of the
+result table), `error` (`(reason, message)`), `polls` (answer "not complete" this many
+times), `script` (no destination table), `dml` (the affected rows), `response` (extra
+keys for the response of a DML statement), `anonymous` (send an error for the job's
+destination table), `no_token` (send no page token), `no_rows` (send no rows with the
+query response).
 """
 add_query!(s::Server, sql::String; kwargs...) = lock(() -> (s.queries[sql] = Dict{Symbol,Any}(kwargs)), s.lock)
 
@@ -81,7 +81,7 @@ function page(s::Server, table::Table, start::Int, max_results::Int; with_schema
     with_schema && print(io, "\"schema\":", JSON.json(table.schema), ",")
     with_total && print(io, "\"totalRows\":\"", total, "\",")
     if count > 0
-        # The rows come first and the token after them, with unusual spaces. The client must not depend on the layout.
+        # The rows come before the token, with odd spacing. The client must not depend on the layout.
         print(io, "\"rows\": [", join(rows, " ,\n "), "] ,")
     end
     with_token && start + count < total && print(io, "\"pageToken\":\"idx:", start + count, "\",")
@@ -239,8 +239,8 @@ function handle(s::Server, req::HTTP.Request)
         selected = get(params, "selectedFields", "")
         if !isempty(selected)
             names = split(selected, ',')
-            # As in BigQuery, the selected columns come in the sequence of the table
-            # schema, not in the sequence of the request.
+            # As in BigQuery, the selected columns come in the order of the table schema, not in the
+            # order of the request.
             idx = sort([findfirst(f -> f["name"] == n, table.schema["fields"]) for n in names])
             table = Table(Dict("fields" => table.schema["fields"][idx]),
                           [JSON.json(Dict("f" => JSON.parse(r)["f"][idx])) for r in table.rows], table.kind)
@@ -254,7 +254,7 @@ end
 
 const BYTES_BILLED = "10485760"
 
-# As in BigQuery, jobs.query reports the bytes billed (`billed`), and getQueryResults does not.
+# As in BigQuery, jobs.query reports the bytes billed (`billed`), but getQueryResults does not.
 function query_page(s::Server, req, job, ref, start::Int, max_results::Int; billed::Bool = false)
     behaviour = job[:behaviour]
     extra = Dict{String,Any}("jobReference" => ref, "totalBytesProcessed" => "12345", "cacheHit" => false)
@@ -266,7 +266,7 @@ function query_page(s::Server, req, job, ref, start::Int, max_results::Int; bill
     table = lock(() -> s.tables[behaviour[:table]], s.lock)
     body = page(s, table, start, get(behaviour, :no_rows, false) ? 0 : max_results;
                 with_token = !get(behaviour, :no_token, false))
-    # Put the job data into the page object.
+    # Merge the job data into the page object.
     body = "{" * chop(JSON.json(extra); head = 1, tail = 1) * "," * chop(body; head = 1, tail = 0)
     return gzip_response(req, body)
 end
@@ -290,8 +290,8 @@ function timestamp_micros(v::AbstractString)
 end
 
 """
-Examine one value of a newline-delimited JSON row against its column, strictly.
-Change it to the format that the REST API uses for values of that type.
+Check one value of a newline-delimited JSON row strictly against its column. Convert it
+to the format that the REST API uses for values of that type.
 """
 function load_value(v, field; element = false)
     typ = uppercase(field["type"])
@@ -407,7 +407,7 @@ function finish_load(s::Server, project::String, upload)
     status = Dict{String,Any}("state" => "DONE")
     statistics = Dict{String,Any}()
     try
-        # The upload does not say that it uses compression. The mock finds a gzip file from its first bytes.
+        # The upload does not say that it is compressed. The mock detects gzip from the first bytes.
         data = upload[:data]
         upload[:gzip] = length(data) >= 2 && data[1] == 0x1f && data[2] == 0x8b
         (upload[:gzip] && length(data) > s.max_gzip_bytes) && throw(LoadError("invalid",
@@ -463,10 +463,10 @@ function handle_upload(s::Server, req::HTTP.Request, project::String, path::Abst
             first, last = parse(Int, m.captures[1]), parse(Int, m.captures[2])
             last - first + 1 == length(req.body) ||
                 return error_response(400, "invalid", "Content-Range does not match the body size")
-            # Only the last chunk can have a size that is not a multiple of 256 KiB.
+            # Only the last chunk may have a size that is not a multiple of 256 KiB.
             (total === nothing && length(req.body) % (256 * 1024) != 0) &&
                 return error_response(400, "invalid", "Chunk size must be a multiple of 262144 bytes")
-            # The mock ignores bytes at an incorrect offset. The 308 response below gives the correct offset.
+            # The mock ignores bytes at a wrong offset. The 308 response below gives the right one.
             first == length(data) && append!(data, req.body[1:min(length(req.body), s.upload_accept_bytes)])
         elseif !isempty(req.body)
             return error_response(400, "invalid", "A status request must not carry data")

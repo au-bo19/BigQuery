@@ -1,6 +1,6 @@
-# The alternative procedure: read the result page by page with the REST API
-# (tabledata.list). The package gets and decodes a number of pages at the same
-# time. This procedure uses only the permissions that the query uses.
+# The fallback: read the result page by page through the REST API (tabledata.list). The
+# package fetches and decodes several pages at the same time. This needs no permissions
+# beyond the ones the query needs.
 
 const REST_TARGET_PAGE_BYTES = 8 * 1024 * 1024    # the maximum response size is 10 MB
 const REST_MAX_PAGE_ROWS = 50_000
@@ -25,8 +25,8 @@ function fetch_table_chunk(conn::Connection, table::TableRef, fields::Vector{Fie
         s = String(raw)
         range = get(top_level_spans(s), "rows", nothing)
         m = range === nothing ? 0 : decode_rows!(cols, fields, s, range)
-        # If a page is larger than the size limit of the server, the server returns
-        # fewer rows than requested. Continue until this chunk is complete.
+        # If a page is larger than the server's size limit, the server returns fewer rows than
+        # requested. Continue until this chunk is complete.
         m == 0 && throw(BigQueryError(
             "BigQuery returned no rows at offset $(start + got) of $(table); expected $(count - got) more"))
         got += m
@@ -43,9 +43,9 @@ end
 
 """
 Download the rows `start .. total-1` of `table` with `concurrency` parallel page
-requests. Return the chunks in the row sequence.
+requests. Return the chunks in row order.
 
-If this task stops (for example, because the user pushes Ctrl-C), the workers stop
+If this task stops (for example, because the user presses Ctrl-C), the workers stop
 after their current page.
 """
 function read_table_rest(conn::Connection, table::TableRef, fields::Vector{Field}, total::Int;
@@ -80,8 +80,8 @@ function read_table_rest(conn::Connection, table::TableRef, fields::Vector{Field
             end
         end
     catch e
-        # An interrupt stops this task, but not the workers. Record the interrupt
-        # as a failure. Then the workers stop before they get the next page.
+        # An interrupt stops this task, but not the workers. Record it as a failure, so that
+        # the workers stop before they fetch the next page.
         record_failure(e)
         rethrow()
     end
@@ -90,10 +90,9 @@ function read_table_rest(conn::Connection, table::TableRef, fields::Vector{Field
 end
 
 """
-Read the pages of a query result with jobs.getQueryResults. The function reads the
-pages one after the other, because each request must have the token from the
-previous page. The package uses this function only if a job has no destination
-table, for example a script.
+Read the pages of a query result with jobs.getQueryResults. The function reads them one
+after the other, because each request needs the token from the previous page. The package
+uses this only for a job without a destination table, such as a script.
 """
 function read_query_pages(conn::Connection, project::String, job_id::String,
                           location::Union{Nothing,String}, fields::Vector{Field},

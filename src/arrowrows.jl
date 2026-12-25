@@ -1,15 +1,15 @@
-# Change Arrow record batches (from the Storage Read API) into the same Julia
-# column types that the REST decoder makes.
+# Convert Arrow record batches (from the Storage Read API) into the same Julia
+# column types that the REST decoder produces.
 #
 # Arrow.jl does not convert the logical types here (`convert = false`). Its
-# TIMESTAMP conversion uses `ZonedDateTime`. That conversion is slow, and its
-# result is different from the REST result. This file converts the values.
+# TIMESTAMP conversion goes through `ZonedDateTime`, which is slow and gives a
+# different result from REST. This file converts the values instead.
 
 const TimeUnit = Arrow.Meta.TimeUnit
 const DateUnit = Arrow.Meta.DateUnit
 
 # In Arrow, a RANGE is a struct with the fields `start` and `end`. A STRUCT from the
-# query can have the same shape. Only the REST schema shows the difference.
+# query can have the same shape. Only the REST schema tells them apart.
 const RangeBound = Union{Missing,Arrow.Date,Arrow.Timestamp}
 const RangeStruct = NamedTuple{(:start, :end),<:Tuple{RangeBound,RangeBound}}
 
@@ -25,8 +25,8 @@ function target_type(T::Type)
     T <: Arrow.Decimal && return T.parameters[3] === Int128 ? Float64 : BigFloat
     T <: AbstractString && return String
     T <: Base.CodeUnits && return Vector{UInt8}
-    # Possibly a RANGE: keep the Arrow values, because DateTime drops the microseconds.
-    # `align_columns` converts them when it knows the type from the schema.
+    # This may be a RANGE. Keep the Arrow values, because DateTime drops the microseconds.
+    # `align_columns` converts them once it knows the type from the schema.
     T <: RangeStruct && return T
     if T <: NamedTuple && isconcretetype(T)
         return NamedTuple{fieldnames(T),Tuple{map(target_type, fieldtypes(T))...}}
@@ -57,17 +57,17 @@ end
     return x * 1_000_000_000
 end
 
-# The largest integer that a Float64 holds exactly, and all smaller integers also.
+# Float64 holds every integer up to this one exactly.
 const EXACT_FLOAT_INT = 2^53
 
 """
-The Float64 nearest to `value / 10^scale`, the same as the REST decoder gives
+The Float64 nearest to `value / 10^scale`. The REST decoder gives the same result
 for the decimal text.
 
-If `value` is small, the function divides directly. Both operands are exact, thus
-one division gives the correctly rounded result. If `value` is large,
-`Float64(value)` rounds, and the division then rounds a second time. Thus the
-function parses the decimal text, as the REST decoder does.
+If `value` is small, the function divides directly. Both operands are exact, so a
+single division is correctly rounded. If `value` is large, `Float64(value)` rounds
+first and the division rounds again. To avoid that, the function parses the decimal
+text, as the REST decoder does.
 """
 function decimal_to_float(value::Integer, scale::Integer)
     scale = Int(scale)
@@ -91,7 +91,7 @@ end
 @inline cv(::Type{String}, x::AbstractString) = String(x)
 @inline cv(::Type{Vector{UInt8}}, x::Base.CodeUnits) = Vector{UInt8}(x)
 
-# A RANGE becomes the text that `range_text` makes from the REST value.
+# A RANGE becomes the same text that `range_text` builds from the REST value.
 cv(::Type{String}, x::RangeStruct) = "[$(bound_text(x[1])), $(bound_text(x[2])))"
 bound_text(::Missing) = "UNBOUNDED"
 bound_text(x::Arrow.Date) = string(cv(Date, x))
@@ -109,7 +109,7 @@ function cv(::Type{Vector{E}}, x::AbstractVector) where {E}
     end
     return out
 end
-# BYTES values arrive as byte vectors. Do not use them as arrays of values.
+# BYTES values arrive as byte vectors. Do not treat them as arrays of values.
 cv(::Type{Vector{UInt8}}, x::AbstractVector{UInt8}) = Vector{UInt8}(x)
 
 function _convert_column(::Type{R}, col::AbstractVector) where {R}
@@ -129,7 +129,7 @@ end
 
 """
 Decode an Arrow IPC stream (a schema message, then record batches). Return
-`(names, columns)` with plain Julia vectors.
+`(names, columns)` as plain Julia vectors.
 """
 function decode_arrow(bytes::Vector{UInt8})
     tbl = Arrow.Table(bytes; convert = false)
@@ -139,10 +139,10 @@ function decode_arrow(bytes::Vector{UInt8})
 end
 
 """
-Put the Arrow columns in the sequence of the REST schema. Change their element
-types to the types from the REST decoder. Thus the download method does not change
-the shape of the result. If a column cannot have the REST type, throw a
-`BigQueryError`. The caller can then use REST.
+Put the Arrow columns in the order of the REST schema, and convert their element types
+to the ones the REST decoder uses. The result then has the same shape for both
+download methods. If a column cannot have the REST type, throw a `BigQueryError`, so
+that the caller can fall back to REST.
 """
 function align_columns(fields::Vector{Field}, names::Vector{Symbol}, cols::Vector{Any})
     out = Vector{Any}(undef, length(fields))

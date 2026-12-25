@@ -1,4 +1,4 @@
-# BigQuery schemas and the related Julia types.
+# BigQuery schemas and the matching Julia types.
 #
 #   INT64 -> Int64             DATE      -> Date
 #   FLOAT64 -> Float64         DATETIME  -> DateTime (the package keeps milliseconds)
@@ -9,8 +9,8 @@
 #   ARRAY<T> -> Vector{T}      GEOGRAPHY / JSON / INTERVAL -> String
 #   RANGE<T> -> String, for example "[2020-01-01, UNBOUNDED)" (see `range_text`)
 #
-# A NULL becomes `missing`. A column gets the element type `Union{Missing,T}` only
-# if it contains a NULL.
+# A NULL becomes `missing`. A column has the element type `Union{Missing,T}` only if it
+# contains a NULL.
 
 @enum Kind::UInt8 begin
     K_INT
@@ -35,7 +35,7 @@ struct Field
     repeated::Bool
     nullable::Bool
     fields::Vector{Field}
-    T::Type   # The Julia type of one value that is not NULL (the element type if the field is repeated)
+    T::Type   # The Julia type of one non-NULL value (the element type if the field is repeated)
 end
 
 function kind_of(typ::AbstractString)
@@ -53,7 +53,7 @@ function kind_of(typ::AbstractString)
     t == "BIGNUMERIC" && return K_BIGNUMERIC
     t in ("RECORD", "STRUCT") && return K_RECORD
     t == "RANGE" && return K_RANGE
-    return K_RAW   # A type that this package does not model. The package keeps the text.
+    return K_RAW   # A type that this package does not know. Keep the text.
 end
 
 function scalar_type(kind::Kind)
@@ -72,7 +72,7 @@ end
 # The type of a value in a STRUCT.
 nested_type(f::Field) = f.repeated ? Vector{f.T} : f.nullable ? Union{Missing,f.T} : f.T
 
-# The element type of a top-level column while the package makes the column.
+# The element type of a top-level column while it is being filled.
 column_type(f::Field) = f.repeated ? Vector{f.T} : Union{Missing,f.T}
 
 function Field(d::AbstractDict)
@@ -111,7 +111,7 @@ end
 
 new_columns(fields::Vector{Field}) = Any[column_type(f)[] for f in fields]
 
-# --- make columns -----------------------------------------------------------
+# --- build columns ----------------------------------------------------------
 
 function _concat(first::Vector{T}, parts::Vector{Any}) where {T}
     total = 0

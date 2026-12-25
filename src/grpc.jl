@@ -1,9 +1,9 @@
-# A minimal gRPC client: unary calls and server-stream calls over the HTTP/2 of libcurl.
+# A minimal gRPC client: unary and server-streaming calls over libcurl's HTTP/2.
 #
-# A gRPC call is an HTTP/2 POST request. Its body contains protobuf messages, each
-# with a length prefix. The status of the call is in the trailers. libcurl (in Julia,
-# through the Downloads standard library) supports HTTP/2 and trailers. Thus this
-# file only adds and removes the 5-byte message frames.
+# A gRPC call is an HTTP/2 POST request. Its body is a series of protobuf messages,
+# each with a length prefix. The status of the call is in the trailers. libcurl (which
+# Julia uses through the Downloads standard library) handles HTTP/2 and trailers, so
+# this file only has to add and remove the 5-byte message frames.
 
 struct GrpcError <: Exception
     code::Int
@@ -21,11 +21,11 @@ grpc_code_name(code::Integer) = get(GRPC_CODE_NAMES, Int(code), "code $code")
 Base.showerror(io::IO, e::GrpcError) =
     print(io, "BigQuery Storage API error (", grpc_code_name(e.code), "): ", e.message)
 
-# Temporary conditions. After one of these errors, the client can try the call again.
+# Temporary conditions. The client can retry the call after one of these errors.
 grpc_retryable(e::GrpcError) = e.code in (4, 8, 10, 13, 14)
 
 """
-Gets the response body from libcurl and cuts it into gRPC messages. Gives each
+Receives the response body from libcurl and splits it into gRPC messages. Passes each
 complete message to `on_message`.
 """
 mutable struct GrpcSink <: IO
@@ -37,7 +37,7 @@ end
 GrpcSink(on_message) = GrpcSink(UInt8[], on_message, nothing, Base.Event())
 
 function Base.unsafe_write(sink::GrpcSink, p::Ptr{UInt8}, nb::UInt)
-    sink.error === nothing || return nb      # a failure occurred before: accept the data and ignore it
+    sink.error === nothing || return nb      # already failed: accept the data and ignore it
     old = length(sink.buf)
     resize!(sink.buf, old + nb)
     GC.@preserve sink unsafe_copyto!(pointer(sink.buf, old + 1), p, nb)
@@ -82,14 +82,13 @@ function grpc_frame(message::Vector{UInt8})
     return frame
 end
 
-# Downloads 1.7 added `interrupt` (cancel a request that is in progress).
+# Downloads 1.7 added `interrupt`, which cancels a request in progress.
 const DOWNLOADS_HAS_INTERRUPT =
     any(m -> :interrupt in Base.kwarg_decl(m), methods(Downloads.request))
 
 """
-A set of calls in progress that the package can cancel together. If one read
-stream fails, or if the user pushes Ctrl-C, the package uses it to stop the other
-streams.
+A set of running calls that can be cancelled together. The package uses it to stop the
+other read streams if one of them fails, or if the user presses Ctrl-C.
 """
 mutable struct CancelGroup
     lock::ReentrantLock
@@ -135,7 +134,7 @@ const NOT_GRPC_MESSAGE = "the server did not answer with gRPC"
 function header_value(headers, name::AbstractString)
     value = nothing
     for (k, v) in headers
-        k == name && (value = v)     # the trailers come last, thus use the last value
+        k == name && (value = v)     # the trailers come last, so the last value wins
     end
     return value
 end
@@ -143,10 +142,9 @@ end
 """
     grpc_call(on_message, dl, url, token, request; routing, user_project, cancel)
 
-Send one protobuf `request` to a gRPC method with a POST request. Call
-`on_message(bytes)` for each response message. Throw `GrpcError` if the call does
-not end with the status OK. If `user_project` is not empty, the request sends it in
-the `x-goog-user-project` header.
+POST one protobuf `request` to a gRPC method. Call `on_message(bytes)` for each
+response message. Throw a `GrpcError` if the call does not end with the status OK. If
+`user_project` is not empty, send it in the `x-goog-user-project` header.
 """
 function grpc_call(on_message, dl::Downloads.Downloader, url::AbstractString, token::AbstractString,
                    request::Vector{UInt8}; routing::AbstractString = "",

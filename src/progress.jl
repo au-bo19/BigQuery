@@ -1,9 +1,9 @@
-# A progress indicator on one line of stderr.
+# A one-line progress indicator on stderr.
 #
-# The worker tasks only change counters. A timer draws the line a few times each
-# second. Thus the line appears on time and keeps moving also when no rows arrive:
-# while the query runs, and while a set of large REST pages downloads in parallel.
-# For those pages, the bytes that have arrived so far count as an estimate of rows.
+# The worker tasks only update counters. A timer draws the line a few times a second,
+# so the line appears on time and keeps moving even when no rows arrive. This happens
+# while the query runs, and while a set of large REST pages downloads in parallel. For
+# those pages, the bytes received so far give an estimate of the rows.
 
 const PROGRESS_DELAY = 1.0        # show nothing for fast operations
 const PROGRESS_INTERVAL = 0.25
@@ -12,13 +12,13 @@ const PROGRESS_WIDTH = 60
 mutable struct Progress
     enabled::Bool
     total::Int                            # -1 while the query runs
-    done::Threads.Atomic{Int}             # the rows that are complete
-    inflight::Threads.Atomic{Int}         # the bytes received for pages that are not complete
-    sample_rows::Threads.Atomic{Int}      # the rows and bytes of the complete pages: they
-    sample_bytes::Threads.Atomic{Int}     # give the number of rows in the `inflight` bytes
+    done::Threads.Atomic{Int}             # rows that are complete
+    inflight::Threads.Atomic{Int}         # bytes received for pages that are not complete yet
+    sample_rows::Threads.Atomic{Int}      # rows and bytes of the complete pages. They
+    sample_bytes::Threads.Atomic{Int}     # convert the `inflight` bytes to rows
     lock::ReentrantLock
-    started::Float64                      # the start of the query, or of the download
-    shown::Int                            # the largest count on the line; it never goes back
+    started::Float64                      # when the query or the download started
+    shown::Int                            # the largest count shown so far (the count never goes down)
     printed::Bool
     closed::Bool
     timer::Union{Nothing,Timer}
@@ -27,7 +27,7 @@ end
 """
     Progress(enabled, total; tick = enabled)
 
-A progress line for `total` rows. A `total` of -1 means that the query still runs.
+A progress line for `total` rows. A `total` of -1 means that the query is still running.
 With `tick = false` there is no timer, and only [`draw!`](@ref) prints (for tests).
 """
 function Progress(enabled::Bool, total::Integer; tick::Bool = enabled)
@@ -135,17 +135,17 @@ function finish!(p::Progress)
 end
 
 """
-Counts the bytes of one HTTP response while they arrive. It is a `progress` callback
-for `Downloads.request`. If the counter has a progress line, the bytes count as rows
-in flight until [`sample!`](@ref).
+Counts the bytes of one HTTP response as they arrive. It is a `progress` callback for
+`Downloads.request`. If the counter has a progress line, the bytes count as rows in
+flight until [`sample!`](@ref).
 """
 mutable struct ByteCounter <: Function
     bar::Union{Nothing,Progress}
-    received::Int      # the bytes of all the attempts
-    last::Int          # the count of the current attempt at the previous call
+    received::Int      # bytes of all attempts
+    last::Int          # the count of the current attempt at the last call
 end
 
-# The arguments: download total, download now, upload total, upload now.
+# Arguments: download total, download now, upload total, upload now.
 function (c::ByteCounter)(_, dl_now::Integer, _, _)
     dl_now < c.last && (c.last = 0)       # a new attempt of the request
     delta = Int(dl_now) - c.last
@@ -158,8 +158,8 @@ end
 
 """
 A byte counter for one request, or `nothing` if `p` shows nothing. With
-`inflight = false`, the bytes do not count on the line until the request is complete
-(for responses that may not contain rows, such as query polls).
+`inflight = false`, the bytes do not show on the line until the request is complete.
+This is for responses that may not contain rows, such as query polls.
 """
 byte_counter(p::Progress; inflight::Bool = true) =
     p.enabled ? ByteCounter(inflight ? p : nothing, 0, 0) : nothing

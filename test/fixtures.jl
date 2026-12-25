@@ -1,5 +1,5 @@
-# Test data: one "truth" table, and independent encoders. The encoders write the
-# table as BigQuery does in its two wire formats (REST JSON and Arrow).
+# Test data: one "truth" table and independent encoders. The encoders write the table
+# as BigQuery does in its two wire formats (REST JSON and Arrow).
 
 module Fixtures
 
@@ -58,7 +58,7 @@ function rest_scalar(x, typ::String)
     typ == "NUMERIC" && return string(x)
     typ == "BOOLEAN" && return x ? "true" : "false"
     typ == "STRING" && return x
-    typ == "TIMESTAMP" && return string(unix_micros(x) + 456)   # the package removes the part below one millisecond
+    typ == "TIMESTAMP" && return string(unix_micros(x) + 456)   # the package drops everything below a millisecond
     typ == "DATE" && return Dates.format(x, dateformat"yyyy-mm-dd")
     typ == "DATETIME" && return Dates.format(x, dateformat"yyyy-mm-ddTHH:MM:SS.sss") * "000"
     typ == "TIME" && return Dates.format(x, dateformat"HH:MM:SS.sss") *
@@ -112,7 +112,7 @@ function arrow_columns(table)
         x = table.x,
         name = table.name,
         flag = table.flag,
-        ts = [lift(v -> ArrowTS(unix_micros(v) + 456), v) for v in table.ts],   # the package removes the part below one millisecond
+        ts = [lift(v -> ArrowTS(unix_micros(v) + 456), v) for v in table.ts],   # the package drops everything below a millisecond
         d = table.d,
         dt = [ArrowDT(unix_micros(v)) for v in table.dt],
         t = [ArrowTime(Dates.value(v) ÷ 1000) for v in table.t],
@@ -126,7 +126,7 @@ end
 rows_of(cols, range) = map(c -> c[range], cols)
 
 """
-Serialize a table as the Storage Read API does: one schema message, and one record
+Serialize a table as the Storage Read API does: one schema message, then one record
 batch message for each element of `ranges`.
 """
 function arrow_messages(cols, ranges; compress = nothing)

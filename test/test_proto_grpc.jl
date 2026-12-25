@@ -1,4 +1,4 @@
-# Protobuf encoders for the server messages, for the tests only (the package only decodes these messages).
+# Protobuf encoders for the server messages. Only the tests need them (the package only decodes these messages).
 function encode_read_session(name, schema, streams, estimated_rows)
     io = IOBuffer()
     B.pb_string(io, 1, name)
@@ -16,7 +16,7 @@ end
 
 function encode_read_rows_response(batch, row_count)
     io = IOBuffer()
-    # First a stats message (field 2), as the real server sends. The decoder must ignore it.
+    # Start with a stats message (field 2), as the real server does. The decoder must skip it.
     B.pb_bytes(io, 2, UInt8[0x12, 0x09, 0x09, 0, 0, 0, 0, 0, 0, 0xe0, 0x3f])
     inner = IOBuffer()
     B.pb_bytes(inner, 1, batch)
@@ -26,7 +26,7 @@ function encode_read_rows_response(batch, row_count)
 end
 
 @testset "protobuf" begin
-    # The expected bytes, written manually from the wire format specification.
+    # The expected bytes, written by hand from the wire format specification.
     @test B.encode_read_rows("s", 0) == UInt8[0x0a, 0x01, 0x73]
     @test B.encode_read_rows("s", 300) == UInt8[0x0a, 0x01, 0x73, 0x10, 0xac, 0x02]
     @test B.encode_create_read_session("p", "t"; max_streams = 3, compression = :none) ==
@@ -58,9 +58,9 @@ end
     @test msg[range] == batch && rows == 4321
     range, rows = B.decode_read_rows_response(UInt8[0x30, 0x00])     # no record batch
     @test isempty(range)
-    @test_throws BigQueryError B.decode_read_rows_response(msg[1:end-10])   # the message is not complete
+    @test_throws BigQueryError B.decode_read_rows_response(msg[1:end-10])   # the message is cut off
 
-    # Negative int64 values use the 10-byte varint format.
+    # Negative int64 values use the 10-byte varint form.
     io = IOBuffer()
     B.pb_int(io, 2, -1)
     @test take!(io) == vcat(UInt8[0x10], fill(0xff, 9), UInt8[0x01])
@@ -80,12 +80,12 @@ end
         @test isempty(sink.buf) && sink.error === nothing
     end
 
-    # A message that is not complete at the end stays in the buffer. The caller finds it.
+    # An incomplete message at the end stays in the buffer, where the caller finds it.
     sink = B.GrpcSink(m -> nothing)
     write(sink, wire[1:end-1])
     @test !isempty(sink.buf)
 
-    # If the consumer fails, the stream stops, and the sink keeps the error.
+    # If the consumer fails, the stream stops and the sink keeps the error.
     sink = B.GrpcSink(m -> error("boom"))
     write(sink, wire)
     @test sink.error isa ErrorException

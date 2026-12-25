@@ -2,65 +2,64 @@
 
 ## Overview
 
-BigQuery.jl is a client for Google BigQuery, providing a small set of
-functions that take you from SQL to a `DataFrame`, and from a `DataFrame` back
-to a table:
+BigQuery.jl is a client for Google BigQuery. It has a small set of functions that take
+you from SQL to a `DataFrame`, and from a `DataFrame` back to a table:
 
-- `bq_connect()` opens a connection to a billing project using your Google
-  credentials.
+- `bq_connect()` opens a connection to a billing project with your Google credentials.
 - `bq_query()` runs a query and returns the whole result as a `DataFrame`.
-- `bq_read_table()` downloads a table directly, without running a query.
+- `bq_read_table()` downloads a table directly, without a query.
 - `bq_write_table()` uploads a `DataFrame`, or any other table, to a BigQuery
   table.
 - `bq_param()` gives a query parameter an explicit BigQuery type.
 
-These work the same way whether a table has ten rows or ten million. The
-package also implements
-[DBInterface.jl](https://github.com/JuliaDatabases/DBInterface.jl), so
-`DBInterface.connect()` and `DBInterface.execute()` work as they do for other
-databases.
+They work the same way whether a table has ten rows or ten million. The package also
+implements [DBInterface.jl](https://github.com/JuliaDatabases/DBInterface.jl), so
+`DBInterface.connect()` and `DBInterface.execute()` work as they do for other databases.
 
-BigQuery.jl is written entirely in Julia. It needs no other language runtime,
-no command-line tool and no storage bucket; the only compiled libraries it
-uses, libcurl, OpenSSL and zlib, ship with Julia. Managing datasets is not covered.
+BigQuery.jl is written entirely in Julia. It needs no other language runtime, no
+command-line tool and no storage bucket. The only compiled libraries it uses are
+libcurl, OpenSSL and zlib, which ship with Julia. The package does not manage datasets.
 
 ## Download methods
 
-Results of up to 10,000 rows come back with the query itself. Larger results
-are downloaded in bulk, by one of two methods:
+Results of up to 10,000 rows come back with the query itself. The package downloads
+larger results in bulk, with one of two methods:
 
 - [Storage Read API](https://cloud.google.com/bigquery/docs/reference/storage)
-  (`method = :arrow`) streams rows as compressed Arrow record batches over
-  several parallel gRPC connections. It is the fast path, and needs the
-  `bigquery.readsessions.create` permission on the billing project plus HTTP/2
-  access to `bigquerystorage.googleapis.com`.
+  (`method = :arrow`) streams rows as compressed Arrow record batches over several
+  parallel gRPC connections. This is the fast path. It needs the
+  `bigquery.readsessions.create` permission on the billing project, and HTTP/2 access
+  to `bigquerystorage.googleapis.com`.
 
 - [REST paging](https://cloud.google.com/bigquery/docs/reference/rest/v2/tabledata/list)
-  (`method = :rest`) fetches and decodes JSON pages on several tasks at once.
-  It is slower, but needs nothing beyond the permission to run the query.
+  (`method = :rest`) fetches and decodes JSON pages on several tasks at once. It is
+  slower, but it needs only the permission to run the query.
 
-The default, `method = :auto`, uses the Storage Read API and switches to REST
-paging with a warning when that is not possible. Both return identical data
-frames.
+The default, `method = :auto`, uses the Storage Read API. If that is not possible, it
+shows a warning and switches to REST paging. Both methods return identical data frames.
 
 ## Uploads
 
 `bq_write_table()` sends a table to BigQuery as a
-[load job](https://cloud.google.com/bigquery/docs/loading-data-local). Rows are
-encoded as newline-delimited JSON, gzipped, and uploaded in chunks of 8 MB, so
-a table of any size can be sent without holding its encoded form in memory,
-and an interrupted connection resumes where it stopped. Load jobs are free,
-and they are atomic: either every row arrives or the table is left as it was.
+[load job](https://cloud.google.com/bigquery/docs/loading-data-local). The package
+encodes the rows as newline-delimited JSON, compresses them with gzip, and uploads them
+in chunks of 8 MB. The encoded table is never all in memory, so you can send a table of
+any size. If the connection breaks, the upload resumes where it stopped. Load jobs are
+free. They are also atomic: either every row arrives, or the table stays as it was.
 
-Compression makes the upload several times smaller: a million rows of four
-columns are 90 MB as JSON and 14 MB on the wire. BigQuery accepts a compressed
-upload of at most 4 GB, against 5 TB uncompressed, so a table that would be
-larger than that even when compressed is sent uncompressed instead; you do not
-need to do anything. `compress = false` turns compression off.
+Compression makes the upload several times smaller. A million rows of four columns are
+90 MB as JSON and 14 MB on the wire. BigQuery accepts at most 4 GB for a compressed
+upload, and 5 TB for an uncompressed one. If a table is larger than 4 GB even after
+compression, the package sends it uncompressed. You do not need to do anything. To turn
+compression off, set `compress = false`.
 
-It needs the `bigquery.jobs.create` permission on the billing project and
-permission to create or update the table (the "BigQuery Data Editor" role on
-the dataset covers the latter). The dataset must already exist.
+An upload needs these permissions:
+
+- `bigquery.jobs.create` on the billing project
+- permission to create or update the table (the "BigQuery Data Editor" role on the
+  dataset includes this)
+
+The dataset must already exist.
 
 ## Installation
 
@@ -73,16 +72,19 @@ Pkg.develop(path = "path/to/package")
 # Pkg.add(url = "https://github.com/...")
 ```
 
-Julia 1.10 or newer is required. Development and testing so far have been on
+The package needs Julia 1.10 or newer. So far, development and testing have been on
 Julia 1.13 on Windows.
 
 ### Checking your setup
 
-The tests need no Google account. To also run them against the real service,
-name a project you can run queries in; this bills a few megabytes of queries to
-it and compares both download methods on a 300,000 row result. To test uploads
-as well, also name a dataset you can create tables in; one table is created
-there, about 25 MB is uploaded to it, and it is dropped again.
+The tests need no Google account. You can also run them against the real service:
+
+- To test queries, set `BIGQUERY_TEST_PROJECT` to a project you can run queries in. The
+  tests compare both download methods on a 300,000 row result. This bills a few
+  megabytes of queries to the project.
+- To test uploads as well, also set `BIGQUERY_TEST_DATASET` to a dataset you can create
+  tables in. The tests create one table there, upload about 25 MB to it, and drop it
+  again.
 
 ``` julia
 # ENV["BIGQUERY_TEST_PROJECT"] = "my-project"
@@ -96,7 +98,7 @@ Pkg.test("BigQuery")
 ``` julia
 using BigQuery
 
-# Credentials are discovered automatically: the GOOGLE_APPLICATION_CREDENTIALS
+# The package finds the credentials automatically: the GOOGLE_APPLICATION_CREDENTIALS
 # variable, a `gcloud auth application-default login`, or the service account
 # of a Google Cloud VM.
 con = bq_connect("my-project")
@@ -172,7 +174,7 @@ bq_read_table(con, "shop.orders"; columns = ["order_id", "amount"], where = "amo
 bq_query(con, "SELEC 1")
 #> ERROR: BigQueryError: Syntax error: Unexpected identifier "SELEC" at [1:1] [reason: invalidQuery, HTTP 400]
 
-# Upload a DataFrame. The table is created, with types taken from the columns.
+# Upload a DataFrame. This creates the table and takes the types from the columns.
 french = bq_query(con, "SELECT * FROM shop.orders WHERE country = 'FR'")
 bq_write_table(con, "shop.orders_fr", french)
 #> (table = "my-project.shop.orders_fr", rows = 200000, job_id = "bqjl_0b9d3a52-6c1e-4b7f-9d67-2f4a8e1c5b30")
@@ -182,13 +184,13 @@ bq_write_table(con, "shop.orders_fr", more_orders; if_exists = :append)
 bq_write_table(con, "shop.orders_fr", french; if_exists = :replace, types = (placed_at = "DATETIME",))
 ```
 
-Query parameters take a `NamedTuple` or `Dict` for `@name` placeholders and a
-`Tuple` or `Vector` for `?` placeholders. Types are inferred from the Julia
-values; use `bq_param(value, "TYPE")` where they cannot be, as in
+Pass query parameters as a `NamedTuple` or `Dict` for `@name` placeholders, and as a
+`Tuple` or `Vector` for `?` placeholders. The package infers the types from the Julia
+values. Where it cannot, use `bq_param(value, "TYPE")`, for example
 `bq_param(missing, "INT64")` or `bq_param(Int[], "ARRAY<INT64>")`.
 
-The same through DBInterface.jl, which returns a Tables.jl table that also
-carries the job's id, bytes processed, bytes billed and rows affected:
+You can do the same through DBInterface.jl. The result is a Tables.jl table that also
+carries the job ID, the bytes processed, the bytes billed and the rows affected:
 
 ``` julia
 using DBInterface, DataFrames
@@ -213,13 +215,13 @@ DBInterface.execute(con, """
 DBInterface.close!(con)
 ```
 
-See the docstrings (`?bq_connect`, `?bq_query`, `?bq_read_table`,
-`?bq_write_table`) for the remaining options, such as `max_bytes_billed`,
-`location` and `progress`.
+See the docstrings (`?bq_connect`, `?bq_query`, `?bq_read_table`, `?bq_write_table`) for
+the other options, such as `max_bytes_billed`, `location` and `progress`.
 
-Each query logs what it billed (`[ Info: Billed: 2.35 GB`), in the REPL and in
-scripts alike. To silence it, pass `show_billed = false` to `bq_connect` (or set
-`con.show_billed = false` later), or to a single `bq_query` / `bq_read_table` call.
+Each query logs the bytes billed (`[ Info: Billed: 2.35 GB`), both in the REPL and in
+scripts. To silence this for a connection, pass `show_billed = false` to `bq_connect`,
+or set `con.show_billed = false` later. To silence it for a single call, pass
+`show_billed = false` to `bq_query` or `bq_read_table`.
 
 ## Data types
 
@@ -237,37 +239,40 @@ BigQuery values arrive as the closest Julia type:
   bounds look like `2020-01-01T12:30:00.250000`, and `TIMESTAMP` bounds add a `Z`.
 - `NULL` becomes `missing`.
 
-A column's element type is `Union{Missing, T}` only when the result contains a
-`NULL` in that column. `DateTime` holds milliseconds, so the microsecond digits
-of `TIMESTAMP` and `DATETIME` values are dropped, and `NUMERIC` is no longer
-exact as a `Float64`; cast to `STRING` in the query to keep either in full.
+A column has the element type `Union{Missing, T}` only if the result contains a `NULL`
+in that column.
+
+Two conversions lose precision. `DateTime` holds milliseconds, so the microsecond digits
+of `TIMESTAMP` and `DATETIME` values are dropped. `NUMERIC` is no longer exact as a
+`Float64`. To keep either in full, cast it to `STRING` in the query.
 
 ### When uploading
 
-A table created by `bq_write_table()` gets its column types from the Julia
-types, the same mapping in reverse:
+When `bq_write_table()` creates a table, the column types come from the Julia types.
+This is the same mapping in reverse:
 
-- `Int64` and other integers become `INT64`; `Float64` and other floats become
-  `FLOAT64`; `Bool` becomes `BOOL`.
+- `Int64` and other integers become `INT64`. `Float64` and other floats become
+  `FLOAT64`. `Bool` becomes `BOOL`.
 - `String`, `Symbol` and `Char` become `STRING`.
-- `Date` and `Time` become `DATE` and `TIME`; `DateTime` becomes `TIMESTAMP`
-  and is taken to be in UTC.
+- `Date` and `Time` become `DATE` and `TIME`. `DateTime` becomes `TIMESTAMP`, and is
+  taken to be in UTC.
 - `BigFloat` becomes `BIGNUMERIC`.
 - `Vector{UInt8}` becomes `BYTES`.
 - Other vectors become `ARRAY<T>` and a `NamedTuple` becomes a `STRUCT`.
-- `missing` and `nothing` become `NULL`. Every column is created nullable.
+- `missing` and `nothing` become `NULL`. All columns are created nullable.
 
-Because `DATETIME` and `NUMERIC` are read as `DateTime` and `Float64`, a table
-that is downloaded and uploaded again would come back with `TIMESTAMP` and
-`FLOAT64` columns. Name the types to get instead with `types`, as in
-`types = (placed_at = "DATETIME", amount = "NUMERIC")`; `JSON` and `GEOGRAPHY`
-columns, which are read as `String`, are asked for the same way.
+`DATETIME` and `NUMERIC` are read as `DateTime` and `Float64`. If you download a table
+and upload it again, those columns would come back as `TIMESTAMP` and `FLOAT64`. To get
+other types, name them in `types`, for example
+`types = (placed_at = "DATETIME", amount = "NUMERIC")`. Do the same for `JSON` and
+`GEOGRAPHY` columns, which are read as `String`.
 
-A column whose element type does not say what it holds, such as `Any`, gets its
-type from its values, and a column of nothing but `missing` becomes `STRING`.
+Some element types, such as `Any`, do not say what a column holds. The column then gets
+its type from its values. A column of nothing but `missing` becomes `STRING`.
 
-When rows are appended to an existing table, that table's schema decides how
-each value is written and `types` is not used. Columns are matched by name, in
-any order, and columns the data does not have are left `NULL`. Text is
-accepted for a column of any type and parsed by BigQuery, which is how to
-write exact `NUMERIC` values or timestamps with microseconds.
+When you append rows to an existing table, that table's schema decides how each value is
+written, and `types` is not used. Columns are matched by name, in any order. Table
+columns that the data does not have are left `NULL`.
+
+A column of any type accepts text, and BigQuery parses it. Use text to write exact
+`NUMERIC` values or timestamps with microseconds.

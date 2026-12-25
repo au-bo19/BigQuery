@@ -1,5 +1,5 @@
 @testset "JSON scanning" begin
-    # The string unescape function must agree with a real JSON parser.
+    # The string unescaping must agree with a real JSON parser.
     samples = ["", "plain", "quote \" backslash \\ slash /", "ctrl \b\f\n\r\t \x01\x1f", "ünïcödé €", "😀 astral 𝄞",
                "ends with backslash \\", "\\\"", "{\"f\":[{\"v\":\"x\"}]}", "a,b]}"]
     for str in samples
@@ -8,7 +8,7 @@
         @test B.make_string(encoded, a, b, esc) == str
         @test next == ncodeunits(encoded) + 1
     end
-    # \u escapes, with a surrogate pair and a surrogate without its pair.
+    # \u escapes, including a surrogate pair and an unpaired surrogate.
     for (encoded, expected) in [("\"\\u0041\\u00e9\"", "Aé"), ("\"\\ud83d\\ude00!\"", "😀!"),
                                 ("\"\\ud83d x\"", "� x"), ("\"\\/\"", "/")]
         a, b, esc, _ = B.scan_string(encoded, 1, ncodeunits(encoded))
@@ -71,7 +71,7 @@ end
     @test B.decode_rows!(cols, fields, body, 1, ncodeunits(body)) == 300
     check_table(B.to_dataframe(B.make_result(fields, cols)), truth)
 
-    # A second page adds rows to the same columns.
+    # A second page appends to the same columns.
     @test B.decode_rows!(cols, fields, body, 1, ncodeunits(body)) == 300
     @test length(cols[1]) == 600
 
@@ -80,7 +80,7 @@ end
     df = B.to_dataframe(B.make_result(fields, empty))
     @test nrow(df) == 0 && eltype(df.id) == Int64 && eltype(df.name) == String && eltype(df.tags) == Vector{String}
 
-    # If the rows do not agree with the schema, the decoder throws an error. It does not read incorrect data.
+    # If the rows do not match the schema, the decoder throws an error and does not return wrong data.
     @test_throws BigQueryError B.decode_rows!(B.new_columns(fields), fields, "[{\"f\":[{\"v\":\"1\"}]}]", 1, 19)
 end
 
@@ -120,7 +120,7 @@ end
         check_table(B.to_dataframe(B.make_result(fields, B.align_columns(fields, names, cols))), truth)
     end
 
-    # The two wire formats must give the same results, and also the same element types.
+    # Both wire formats must give the same results, including the element types.
     rows = rest_rows(truth)
     body = "[" * join(rows, ",") * "]"
     rest_cols = B.new_columns(fields)
@@ -133,7 +133,7 @@ end
         @test isequal(r, a)
     end
 
-    # The column sequence is the sequence of the requested fields, also if the Arrow sequence is different.
+    # The columns follow the order of the requested fields, even if the Arrow order is different.
     reordered = B.align_columns(fields[[3, 1]], names, cols)
     @test isequal(reordered[1], truth.name) && reordered[2] == truth.id
 end
@@ -157,8 +157,8 @@ end
     @test cols[4] == [0.1, -1.0e-9]
     @test cols[5] isa Vector{Vector{Int64}} && cols[5] == [[1, 2], Int64[]]
 
-    # A NUMERIC value with many digits: the Arrow decoder and the REST decoder must
-    # give the same Float64. One division of a rounded Float64 can round two times.
+    # A NUMERIC value with many digits: the Arrow and REST decoders must give the same
+    # Float64. Dividing an already rounded Float64 can round twice.
     mismatches = 0
     for unscaled in vcat(rand(Int128(10)^17:Int128(10)^28, 20_000), Int128[0, 1, -1, 2^53, -(2^53) - 1, Int128(10)^38 - 1])
         digits = lpad(string(abs(unscaled)), 10, '0')
@@ -248,7 +248,7 @@ end
         @test eltype(col) === B.column_type(fields[1])
     end
 
-    # The REST decoder also accepts other formats. It does not change unknown text.
+    # The REST decoder also accepts other formats, and leaves unknown text as it is.
     ts_text = "[2020-01-01T00:00:00Z, 2020-01-01T00:00:00.500000Z)"
     @test B.range_text("[1.5778368E9, 1577836800.5)") == ts_text
     @test B.range_text("[2020-01-01 00:00:00+00, 2020-01-01 00:00:00.5 UTC)") == ts_text
@@ -268,7 +268,7 @@ end
     @test err isa BigQueryError
     @test all(occursin(err.message), ("`c`", "String", "Int64"))
     @test_throws BigQueryError B.align_columns(fields("RANGE"), [:c], Any[[(a = 1,)]])
-    # NULL in an array, and different field names in a STRUCT.
+    # NULL in an array, and other field names in a STRUCT.
     repeated = B.parse_schema(Dict("fields" => Any[Dict("name" => "c", "type" => "INTEGER", "mode" => "REPEATED")]))
     @test_throws BigQueryError B.align_columns(repeated, [:c], Any[[[1, missing]]])
     record = B.parse_schema(Dict("fields" => Any[Dict("name" => "c", "type" => "RECORD", "fields" => Any[
@@ -293,7 +293,7 @@ end
     @test !B.has_order_by("SELECT 'order by' AS s, \"order by\" AS d, `order by` FROM t")
     @test !B.has_order_by("SELECT '''it's an order by''' AS s, 'a\\'order by' AS e FROM t")
     @test B.has_order_by("SELECT ')' AS p FROM t ORDER BY p")
-    # Parentheses around the full query do not hide its ORDER BY.
+    # Parentheses around the whole query do not hide its ORDER BY.
     @test B.has_order_by("(SELECT * FROM t ORDER BY x)")
     @test B.has_order_by("  -- note\n ( /* a */ (SELECT f(a) FROM t ORDER BY x LIMIT 5) ) ; -- end\n")
     @test B.has_order_by("WITH a AS (SELECT 1), b AS (SELECT 2) (SELECT * FROM a ORDER BY x)")

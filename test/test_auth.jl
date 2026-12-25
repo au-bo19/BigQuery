@@ -1,6 +1,6 @@
 const libcrypto = B.libcrypto
 
-# A temporary RSA key that the tests make when they start. The repository contains no secret.
+# A temporary RSA key, generated when the tests start. The repository contains no secret.
 function generate_rsa_pem()
     pkey = ccall((:EVP_PKEY_Q_keygen, libcrypto), Ptr{Cvoid},
                  (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Csize_t...), C_NULL, C_NULL, "RSA", 2048)
@@ -50,7 +50,7 @@ function form_fields(body::AbstractString)
     return fields
 end
 
-# An environment that hides the real credentials on the computer that runs the tests.
+# An environment that hides the real credentials of the machine that runs the tests.
 function clean_env(f, extra::Pair...)
     withenv(f, "GOOGLE_APPLICATION_CREDENTIALS" => nothing, "GOOGLE_CLOUD_PROJECT" => nothing,
             "GCLOUD_PROJECT" => nothing, "CLOUDSDK_CONFIG" => mktempdir(), "NO_GCE_CHECK" => "true",
@@ -87,7 +87,7 @@ end
             @test occursin("sa@proj.iam.gserviceaccount.com", sprint(show, con))
             @test !occursin("PRIVATE", sprint(show, con))
             @test bq_query(con, "SELECT 1").x == [1]
-            bq_query(con, "SELECT 1")                         # the package uses the same token again
+            bq_query(con, "SELECT 1")                         # reuses the same token
             log = requests(server)
             token_calls = filter(r -> r.path == "/token", log)
             @test length(token_calls) == 1
@@ -105,12 +105,12 @@ end
             @test all(r -> r.auth == "Bearer mock-token-1", api_calls)
             @test all(r -> isempty(r.user_project), api_calls)      # only user credentials have a quota project
 
-            # After a 401 (an expired or revoked token), the package gets a new token one time, automatically.
+            # After a 401 (an expired or revoked token), the package gets a new token once, automatically.
             push!(server.reject_tokens, "mock-token-1")
             @test bq_query(con, "SELECT 1").x == [1]
             @test count(r -> r.path == "/token", requests(server)) == 2
 
-            # Scopes from the user.
+            # Custom scopes.
             con2 = bq_connect("p"; credentials = key, endpoint = base,
                               scopes = ["https://www.googleapis.com/auth/bigquery", "https://www.googleapis.com/auth/drive.readonly"])
             reset_log!(server)
@@ -126,7 +126,7 @@ end
             dir = mktempdir()
             write(joinpath(dir, "application_default_credentials.json"), JSON.json(adc))
             reset_log!(server)
-            # The package finds the file in the gcloud configuration directory, as on a computer that has used gcloud.
+            # The package finds the file in the gcloud configuration directory, as on a machine that has gcloud.
             con = clean_env("CLOUDSDK_CONFIG" => dir) do
                 bq_connect(; endpoint = base)
             end
@@ -143,7 +143,7 @@ end
             @test B.user_project(no_quota) == ""
             @test !any(p -> first(p) == "x-goog-user-project", B.auth_headers(no_quota))
 
-            # GOOGLE_APPLICATION_CREDENTIALS has priority, and an explicit project has priority over the project in the file.
+            # GOOGLE_APPLICATION_CREDENTIALS comes first, and an explicit project overrides the project in the file.
             path = joinpath(dir, "application_default_credentials.json")
             con = clean_env("GOOGLE_APPLICATION_CREDENTIALS" => path, "GOOGLE_CLOUD_PROJECT" => "env-project") do
                 bq_connect(; endpoint = base)
@@ -170,7 +170,7 @@ end
             reset_log!(server)
             @test bq_query(con, "SELECT 1").x == [1]
             @test first(requests(server)).auth == "Bearer static-token"
-            # The package cannot refresh a static token. Thus the 401 goes to the caller.
+            # The package cannot refresh a static token, so the 401 goes to the caller.
             push!(server.reject_tokens, "static-token")
             err = try
                 bq_query(con, "SELECT 1")
@@ -214,7 +214,7 @@ end
                 bq_connect("p")
             end
             @test_throws ArgumentError bq_connect("p"; credentials = Dict("type" => "external_account"))
-            @test_throws ArgumentError clean_env(() -> bq_connect(; token = "t"))     # there is no project
+            @test_throws ArgumentError clean_env(() -> bq_connect(; token = "t"))     # no project
         end
     finally
         stop!(server)

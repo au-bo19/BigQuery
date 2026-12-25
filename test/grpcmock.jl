@@ -1,17 +1,17 @@
-# A scripted gRPC server. It tests the Storage Read API client of BigQuery.jl over
-# real HTTP/2 (plain text, "prior knowledge"). The HTTP/2 protocol comes from
-# libnghttp2. Julia includes this library (libcurl uses it for HTTP/2). The server
-# does not decode protobuf. The responses are byte files that the tests make, and
-# the server keeps each request in a log for the tests.
+# A scripted gRPC server. It tests the package's Storage Read API client over real
+# HTTP/2 (plain text, "prior knowledge"). libnghttp2 handles the HTTP/2 protocol. It
+# ships with Julia, because libcurl uses it. The server does not decode protobuf. The
+# responses are byte files that the tests create, and the server logs every request
+# for the tests to check.
 #
 # A plan sets the responses: Dict("<key>" => [step, ...]).
 #   key  = "CreateReadSession"  or  "ReadRows:<stream name>"
 #   step = Dict("file" => "x.bin" or nothing, "status" => 0, "message" => "", "chunk" => 1000)
-# Call n for a key sends step n (after the last step, the last step repeats).
+# Call n for a key sends step n. After the last step, that step repeats.
 #
-# The server sends the response body in parts of "chunk" bytes. After each part, it
-# writes to the socket and lets the other tasks run. Thus the messages arrive in
-# parts, divided at random positions.
+# The server sends the response body in pieces of "chunk" bytes. After each piece, it
+# writes to the socket and yields to other tasks. The messages therefore arrive in
+# pieces, split at arbitrary positions.
 
 module GrpcMock
 
@@ -47,14 +47,14 @@ end
 mutable struct Stream
     id::Int32
     headers::Dict{String,String}
-    body::Vector{UInt8}       # the request body
-    data::Vector{UInt8}       # the response body
-    sent::Int                 # the bytes of `data` that the server has sent
+    body::Vector{UInt8}       # request body
+    data::Vector{UInt8}       # response body
+    sent::Int                 # bytes of `data` already sent
     chunk::Int
     status::Int
     message::String
-    round_done::Bool          # the stream has sent one part in this round
-    deferred::Bool            # the stream waits for the next round
+    round_done::Bool          # the stream already sent a piece in this round
+    deferred::Bool            # the stream is waiting for the next round
 end
 
 Stream(id::Int32) = Stream(id, Dict{String,String}(), UInt8[], UInt8[], 0, 4096, 0, "", false, false)
@@ -64,8 +64,8 @@ mutable struct Connection
     socket::TCPSocket
     session::Ptr{Cvoid}
     streams::Dict{Int32,Stream}
-    complete::Vector{Int32}   # the streams with a complete request that has no response yet
-    wake::Base.Condition      # the writer task waits on this condition
+    complete::Vector{Int32}   # streams with a complete request and no response yet
+    wake::Base.Condition      # the writer task waits on this
     closed::Bool
     error::Any
 end
@@ -96,14 +96,14 @@ clear_requests!(s::Server) = (empty!(s.log); nothing)
 
 # --- nghttp2 callbacks ---------------------------------------------------------
 #
-# nghttp2 calls these functions in nghttp2_session_mem_recv and nghttp2_session_mem_send.
-# They must not throw an error and must not let other tasks run, because a different
-# task can then use the same session. Thus they only record data. The tasks of the
-# connection do the remaining work after the nghttp2 call.
+# nghttp2 calls these functions from nghttp2_session_mem_recv and nghttp2_session_mem_send.
+# They must not throw and must not yield, because another task could then enter the same
+# session. So they only record data. The connection's tasks do the rest after the nghttp2
+# call returns.
 
 const READ_CALLBACK = Ref{Ptr{Cvoid}}(C_NULL)
 
-# The frame header (nghttp2_frame_hd) is at the start of each frame:
+# Every frame starts with the frame header (nghttp2_frame_hd):
 # size_t length; int32_t stream_id; uint8_t type; uint8_t flags.
 frame_stream_id(frame::Ptr{Cvoid}) = unsafe_load(Ptr{Int32}(frame + sizeof(Csize_t)))
 frame_type(frame::Ptr{Cvoid}) = unsafe_load(Ptr{UInt8}(frame + sizeof(Csize_t) + 4))
@@ -164,8 +164,8 @@ function on_stream_close(session::Ptr{Cvoid}, id::Int32, error_code::UInt32, use
     end
 end
 
-# Give nghttp2 the next part of a response body. Each stream gives one part in each
-# round. After that, it defers until the writer task starts the next round.
+# Give nghttp2 the next piece of a response body. Each stream gives one piece per round.
+# It then defers until the writer task starts the next round.
 function read_data(session::Ptr{Cvoid}, id::Int32, buf::Ptr{UInt8}, maxlen::Csize_t, data_flags::Ptr{UInt32},
                    source::Ptr{Cvoid}, user_data::Ptr{Cvoid})::Cssize_t
     try
@@ -251,7 +251,7 @@ function answer!(c::Connection, stream::Stream)
 
     steps = get(s.plan, key, nothing)
     if steps === nothing
-        # A response with only headers: the status is in the first and only HEADERS frame.
+        # A headers-only response: the status is in the first and only HEADERS frame.
         submit_response(c, stream.id, [":status" => "200", "content-type" => "application/grpc",
                                        "grpc-status" => "5", "grpc-message" => HTTP.escapeuri("no plan for " * key)], false)
         return nothing
@@ -359,8 +359,8 @@ end
 """
     Server(dir)
 
-Start a server on a free port of 127.0.0.1. The files of the plan steps are in `dir`.
-The tasks of the server run on the thread of the caller.
+Start a server on a free port of 127.0.0.1. `dir` holds the files of the plan steps.
+The server's tasks run on the caller's thread.
 """
 function Server(dir::AbstractString)
     listener = listen(Sockets.localhost, 0)
